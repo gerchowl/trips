@@ -1,0 +1,11 @@
+# ski-touring
+- [ ] touring skis / splitboard, skins
+- [ ] touring boots, poles
+- [ ] ski crampons
+- [ ] avalanche transceiver, probe, shovel (tested)
+- [ ] helmet, goggles, sunglasses
+- [ ] layers: base, insulation, shell; spare gloves
+- [ ] backpack with avalanche-airbag if available
+- [ ] avalanche bulletin checked, route plan, offline map
+- [ ] first-aid kit, emergency blanket
+- [ ] thermos, snacks
