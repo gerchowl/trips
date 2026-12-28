@@ -65,3 +65,37 @@ In an instance repo shell (`trips` on PATH from this flake):
 Python helpers for adapters and the watch: `trips.observations.latest(root,
 source, sourceRef, view="detail")` and `changed(root, obs)` (content hash
 differs from the latest logged observation of the same listing and view).
+
+## Destinations, POIs and walks
+
+A destination README's frontmatter configures the geo tooling:
+
+```yaml
+bbox: [46.20, 7.56, 46.26, 7.62]        # south, west, north, east
+navetteOperators: [Example Tourist Office]  # bus stops run by these = navette stops
+funicularOperators: [Example Funicular Co]  # railway stations run by these = funicular
+```
+
+Bus stops whose operator looks like a tourist office are navette stops even
+without the list.
+
+- `trips pois fetch <dest> [--from-file overpass.json]` — one Overpass query
+  over `bbox` → `<dest>/pois/pois.yml` (+ cached raw JSON). Kinds:
+  `lift-station`, `beginner-lift` (served only by magic carpets / rope tows),
+  `funicular-station`, `navette-stop`, `bus-stop`, `rail-station`. Entries
+  with `manual: true` survive rebuilds; a manual entry with an `osmId`
+  replaces the generated one. A cached pull without line geometry cannot name
+  unnamed stations reliably — prefer the live query.
+- `trips walk <dest> [--per-kind N] [--ski-boots [F]] [--no-elevation]` —
+  shortest walk from every place with `geo` to the nearest N POIs per kind:
+  footway graph from one Overpass pull (cached), heights from the swisstopo
+  profile service (one call per route, cached), minutes by Tobler's hiking
+  function. Output `<dest>/pois/walks.yml`: `place, poi, poiKind, minutes,
+  meters, ascentM, descentM, winter (groomed|unverified), engine, line`.
+  `winter: groomed` only when every segment is a tagged winter path.
+- `trips map <dest> [-o map.html]` — static Leaflet page: places (popup with
+  beds, parking, status, nearest walk per kind), POIs by kind, walk lines;
+  swisstopo national map tiles.
+
+Attribution when sharing outputs: © swisstopo; © OpenStreetMap contributors
+(ODbL). Do not embed OpenSnowMap tiles.
