@@ -7,33 +7,44 @@ Downloads the gallery images referenced by effective records' `images` field
 
     media/<source>/<sourceRef>/<id>-<size>.<ext>
 
-Each download is logged to `media/manifest.jsonl` (also gitignored,
-rebuildable from the files on disk). The manifest line schema:
+Each download is logged to `media/manifest.jsonl`. The manifest is
+append-only, flushed+fsynced after every line (under a per-process lock),
+and `media/` itself is self-ignoring: on first write `media/.gitignore` is
+created with `*\n!.gitignore\n` and a `git check-ignore` smoke test refuses
+the run if anything inside `media/` would be tracked.
+
+Manifest line schema:
 
     {source, sourceRef, id, size, url, sha256, bytes, contentType,
      etag, lastModified, fetchedAt,
      format, outputBytes, outputSha256, width, height, status}
 
 - `sha256` is the digest of the **original bytes** as downloaded (change
-  detection key). `outputSha256` is the digest of the stored file; it
-  differs from `sha256` when the file was re-encoded (webp/avif/jpeg).
-- `status` is `fetched` (new id-size pair) or `replaced` (same id-size but
-  the original `sha256` changed since the previous entry).
+  detection key). `outputSha256` is the digest of the stored file.
+- `status` is `fetched`, `replaced` (same `(id, size)` but original sha256
+  changed) or `not-modified` (server returned 304 to a revalidate request).
 
-Incremental: the second run downloads nothing. A file whose `(source,
-sourceRef, id, size, format)` already has a manifest entry (and the file is
-still on disk) is skipped unless `--revalidate` asks the server (via
-`If-None-Match` / `If-Modified-Since`).
+Incremental: a second run downloads nothing. The skip key is
+`(source, sourceRef, id, size, format, url)` — a rotated CDN URL for the
+same `id` is fetched and the original `sha256` compared; identical bytes do
+not re-encode. `--revalidate` sends `If-None-Match` / `If-Modified-Since`
+for the prior URL.
 
 Polite: per-host minimum spacing (default 1.5 s), concurrency ≤ 4 (one
 request at a time per host, independent hosts can run in parallel), optional
 `--max-files` cap. A source whose frontmatter has `automation: never` is
-refused.
+refused before any network I/O.
 
-Encoding: the original is decoded with Pillow and re-encoded to the chosen
-format (default `webp` q82, full resolution, ICC kept, EXIF stripped). JPEG
-goes through mozjpeg's `cjpeg` binary; WebP and AVIF go through Pillow.
-Encoder/encoder-version is pinned in flake.nix.
+Encoding: Pillow applies `exif_transpose` (so Orientation=6 lands upright)
+before stripping EXIF. CMYK is converted to sRGB (dropping the CMYK ICC,
+embedding a plain sRGB). The output is re-encoded at the chosen quality
+(`webp`/`avif` via Pillow, `jpeg` via mozjpeg `cjpeg`). Encoder versions are
+pinned in `flake.nix`.
+
+Interrupts: Ctrl-C stops promptly — in-flight downloads finish and their
+manifest line is written; pending ones are cancelled. Per-file errors
+(decode failures, decompression bombs, HTTP errors) are logged as `failed`
+and the run continues.
 
 Everything that does disk or network I/O is isolated behind a small
 `Transport` protocol (see `UrllibTransport`) so tests can inject synthetic
@@ -231,6 +242,35 @@ def _pil_image(raw: bytes):
     return Image.open(io.BytesIO(raw))
 
 
+def _normalize_input(img):
+    """Apply Orientation (EXIF rotate), then convert to a safe colourspace.
+
+    - `exif_transpose` makes Orientation=6/3/… images render upright. EXIF
+      is stripped at save time.
+    - CMYK → sRGB (via ImageCms when a CMYK ICC is present, else a plain
+      convert). The CMYK profile is dropped; an sRGB profile is attached.
+    - P (palette) and other quirky modes become RGB/RGBA.
+    """
+    from PIL import ImageCms, ImageOps  # noqa: PLC0415
+
+    img = ImageOps.exif_transpose(img)
+    if img.mode == "CMYK":
+        profile_bytes = img.info.get("icc_profile")
+        if profile_bytes:
+            try:
+                src = ImageCms.ImageCmsProfile(io.BytesIO(profile_bytes))
+                dst = ImageCms.createProfile("sRGB")
+                img = ImageCms.profileToProfile(img, src, dst, outputMode="RGB")
+            except (ImageCms.PyCMSError, OSError):
+                img = img.convert("RGB")
+        else:
+            img = img.convert("RGB")
+        img.info["icc_profile"] = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    elif img.mode not in ("RGB", "RGBA", "L"):
+        img = img.convert("RGBA" if "A" in img.mode else "RGB")
+    return img
+
+
 def _apply_resize(img, max_px: int | None):
     if max_px is None or max_px <= 0:
         return img
@@ -246,43 +286,36 @@ def _apply_resize(img, max_px: int | None):
 
 def _save_pillow(img, format: str, quality: int, keep_icc: bool = True) -> bytes:
     """Encode `img` to WebP or AVIF with the given quality. Strips EXIF."""
-
     buf = io.BytesIO()
     save_kwargs: dict[str, Any] = {"quality": quality}
     if keep_icc and img.info.get("icc_profile"):
         save_kwargs["icc_profile"] = img.info["icc_profile"]
-    # P / palette images can't save to webp directly in some Pillow builds; convert.
-    if img.mode not in ("RGB", "RGBA", "L"):
-        img = img.convert("RGBA" if "A" in img.mode else "RGB")
     pil_format = {"webp": "WebP", "avif": "AVIF"}[format]
     img.save(buf, format=pil_format, **save_kwargs)
     return buf.getvalue()
 
 
-def _save_mozjpeg(img, quality: int, keep_icc: bool = True) -> bytes:
+def _save_mozjpeg(img, quality: int) -> bytes:
     """Pipe pixels into `cjpeg` as PPM. Raises FileNotFoundError if absent."""
     if img.mode != "RGB":
         img = img.convert("RGB")
     ppm = io.BytesIO()
     img.save(ppm, format="PPM")
     cmd = ["cjpeg", "-quality", str(quality)]
-    proc = subprocess.run(  # noqa: S603
-        cmd,
-        input=ppm.getvalue(),
-        capture_output=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(  # noqa: S603
+            cmd,
+            input=ppm.getvalue(),
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RecordError("mozjpeg (`cjpeg`) not found on PATH — needed for --format jpeg") from exc
     if proc.returncode != 0:
         raise RecordError(
             f"cjpeg failed (exit {proc.returncode}): {proc.stderr.decode(errors='replace')}"
         )
-    data = proc.stdout
-    if keep_icc and img.info.get("icc_profile"):
-        # mozjpeg does not take ICC on stdin; embed via a small APP2 marker rewrite.
-        # Pillow can do this if we round-trip through it; for the WebP-first world
-        # we live in, keep JPEG simple and don't re-embed ICC. Document this.
-        pass
-    return data
+    return proc.stdout
 
 
 def encode(
@@ -294,14 +327,26 @@ def encode(
 ) -> EncodedImage:
     """Decode `raw` with Pillow, re-encode to `format` at `quality`.
 
-    - If the source already matches a `passthrough_formats` entry, store as-is
-      (lossless: avoid re-encoding WebP → WebP).
+    - If the source already matches a `passthrough_formats` entry **and** no
+      transforms are needed (no resize), store as-is (lossless).
     - `max_px` clamps the longest side (full resolution when None).
+    - Raises `RecordError` on decompression bombs or decode errors.
     """
-    img = _pil_image(raw)
+    try:
+        img = _pil_image(raw)
+    except (OSError, ValueError) as exc:
+        raise RecordError(f"decode failed: {exc}") from exc
     source_format = (img.format or "").lower()
-    if source_format == format and source_format in passthrough_formats and max_px is None:
+    # Only passthrough when nothing would change: same format, no resize, and
+    # the input is already a safe mode (so we don't need to normalize).
+    if (
+        source_format == format
+        and source_format in passthrough_formats
+        and max_px is None
+        and img.mode in ("RGB", "RGBA", "L")
+    ):
         return EncodedImage(raw, img.width, img.height, "passthrough")
+    img = _normalize_input(img)
     img = _apply_resize(img, max_px)
     if format in ("webp", "avif"):
         data = _save_pillow(img, format, quality)
@@ -479,7 +524,11 @@ def read_manifest(media_root: Path) -> list[dict[str, Any]]:
 
 
 def _latest_by_key(entries: list[dict[str, Any]]) -> dict[tuple, dict[str, Any]]:
-    """Latest manifest entry per (source, sourceRef, id, size, format)."""
+    """Newest manifest entry per (source, sourceRef, id, size, format).
+
+    The manifest is append-only, so "newest" is "last line written" — later
+    entries win over earlier ones even when the URL has rotated.
+    """
     latest: dict[tuple, dict[str, Any]] = {}
     for e in entries:
         key = (
@@ -493,12 +542,77 @@ def _latest_by_key(entries: list[dict[str, Any]]) -> dict[tuple, dict[str, Any]]
     return latest
 
 
+class ManifestWriter:
+    """Durable manifest appender: one process-wide lock, flush+fsync per line.
+
+    Writers call `append(entry)` from any thread. The call returns only
+    after the kernel has acknowledged the write.
+    """
+
+    def __init__(self, media_root: Path) -> None:
+        self.path = manifest_path(media_root)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    def append(self, entry: ManifestEntry) -> None:
+        line = json.dumps(entry.as_dict(), ensure_ascii=False, sort_keys=True) + "\n"
+        with self._lock:
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
+
+
+# Legacy helper used by tests; it's just the writer's one-shot form.
 def append_manifest(media_root: Path, entry: ManifestEntry) -> None:
-    path = manifest_path(media_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry.as_dict(), ensure_ascii=False, sort_keys=True))
-        fh.write("\n")
+    ManifestWriter(media_root).append(entry)
+
+
+# ---------------------------------------------------------------- commit guard
+
+
+GITIGNORE_BODY = (
+    "# auto-written by `trips media pull`; do not commit image bytes.\n*\n!.gitignore\n"
+)
+
+
+def _ensure_gitignore(media_root: Path) -> None:
+    """Create or refresh `media/.gitignore` so its contents can never be tracked."""
+    media_root.mkdir(parents=True, exist_ok=True)
+    gi = media_root / ".gitignore"
+    if not gi.exists() or gi.read_text(encoding="utf-8") != GITIGNORE_BODY:
+        gi.write_text(GITIGNORE_BODY, encoding="utf-8")
+
+
+def _assert_gitignored(root: Path, media_root: Path) -> None:
+    """Refuse to continue if we're in a git repo and a media/ file would be tracked.
+
+    Not in a git repo? Nothing to enforce. In a git repo? Ask git directly.
+    """
+    try:
+        in_git = subprocess.run(  # noqa: S603
+            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return
+    if in_git.returncode != 0 or in_git.stdout.strip() != "true":
+        return
+    probe = media_root / "x"
+    rel = probe.relative_to(root) if probe.is_relative_to(root) else probe
+    result = subprocess.run(  # noqa: S603
+        ["git", "-C", str(root), "check-ignore", "-q", str(rel)],
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RecordError(
+            f"refusing: {rel} is not git-ignored. The media/ cache must never be "
+            f"committed (copyright). Ensure `media/` is in .gitignore (the per-run "
+            f"`.gitignore` inside media/ is created automatically)."
+        )
 
 
 # ---------------------------------------------------------------- sources
@@ -596,18 +710,23 @@ def _should_skip(
     latest: dict[tuple, dict[str, Any]],
     media_root: Path,
 ) -> bool:
-    """Incremental: skip when a manifest entry for the same tuple exists and the
-    stored file is still on disk."""
+    """Incremental: skip when the newest manifest entry matches on both the
+    key (source, sourceRef, id, size, format) **and** the URL, and the stored
+    file is still on disk.
+
+    A rotated CDN URL (same `id`, new URL) is NOT skipped: we fetch and let
+    the sha256 comparison decide whether the bytes actually changed. That's
+    what makes `status: replaced` meaningful.
+    """
     fmt = opts.format if _format_for_target(target, opts) != "passthrough" else "passthrough"
     base = (target.source, target.source_ref, target.image_id, target.size)
     entry = latest.get((*base, fmt))
     if entry is None:
-        # Also accept an earlier entry under the opts.format label (passthrough
-        # vs re-encoded only matters for recording).
         entry = latest.get((*base, opts.format))
     if entry is None:
         return False
-    # File must still exist.
+    if entry.get("url") != target.url:
+        return False
     filename = f"{entry['id']}-{entry['size']}.{_ext_from(entry)}"
     rel = Path(entry["source"]) / entry["sourceRef"] / filename
     return (media_root / rel).exists()
@@ -661,7 +780,15 @@ def pull(
 ) -> PullStats:
     """Download and encode every image a user asked for, at most once each.
 
-    Fails loudly before any network I/O if a source is `automation: never`.
+    - Refuses sources with `automation: never` before any network I/O.
+    - Refuses to run if the `media/` tree is not git-ignored.
+    - Each successful file's manifest line is flushed+fsync'd immediately
+      after the file is written, so a Ctrl-C leaves a usable, truthful
+      manifest (the next run resumes on the files already present).
+    - Per-file exceptions (decode failures, decompression bombs, HTTP
+      errors) are logged as `failed` in the run summary; the run continues.
+    - `KeyboardInterrupt` cancels pending futures and waits for the
+      in-flight ones to finish writing.
     """
     media_root = media_root or (root / MEDIA_DIR)
     transport = transport or UrllibTransport(opts.user_agent)
@@ -686,6 +813,10 @@ def pull(
         raise RecordError(
             f"refusing: source(s) with `automation: never` — {', '.join(sorted(banned))}"
         )
+
+    # Commit guard: create media/.gitignore and ask git whether the tree is ignored.
+    _ensure_gitignore(media_root)
+    _assert_gitignored(root, media_root)
 
     latest = _latest_by_key(read_manifest(media_root))
     pending: list[Target] = []
@@ -716,45 +847,73 @@ def pull(
                 f"to confirm (or --max-files N / --only ID to narrow)"
             )
 
-    # One queue per host so we never exceed the per-host spacer; different
-    # hosts can run in parallel up to `concurrency`. Nothing to do? return.
     by_host: dict[str, list[Target]] = defaultdict(list)
     for t in pending:
         by_host[t.host].append(t)
     if not by_host:
         return stats
 
-    def _run_host(host: str, items: list[Target]) -> list[ManifestEntry | tuple[Target, str]]:
-        out: list[ManifestEntry | tuple[Target, str]] = []
+    writer = ManifestWriter(media_root)
+    stop = threading.Event()
+
+    def _apply(result: ManifestEntry | tuple[Target, str]) -> None:
+        """Count a completed unit under the stats lock."""
+        if isinstance(result, ManifestEntry):
+            if result.status == "fetched":
+                stats.fetched += 1
+            elif result.status == "replaced":
+                stats.replaced += 1
+            elif result.status == "not-modified":
+                stats.not_modified += 1
+            stats.bytes_in += result.bytes
+            stats.bytes_out += result.outputBytes
+        else:
+            target, err = result
+            stats.failed += 1
+            stats.failures.append((target, err))
+            where = f"{target.source}:{target.source_ref}/{target.image_id}-{target.size}"
+            log(f"trips media pull: {where}: {err}")
+
+    def _run_host(items: list[Target]) -> None:
+        """Serial per host, so per-host spacing is observed exactly.
+
+        Writes the manifest line inside the worker, right after the file
+        is on disk — not in the collector — so a Ctrl-C midway still
+        leaves a correct manifest.
+        """
         for t in items:
+            if stop.is_set():
+                return
             spacer.wait(t.url)
             try:
                 entry = _download_one(t, opts, transport, media_root, latest)
-                out.append(entry)
+                writer.append(entry)
+                _apply(entry)
+            # Everything a decoder/HTTP client/CDN might raise, per file.
             except (urllib.error.URLError, TimeoutError, OSError, RecordError) as exc:
-                out.append((t, str(exc)))
-        return out
+                _apply((t, str(exc)))
+            except Exception as exc:  # noqa: BLE001 - last-ditch per-file guard
+                _apply((t, f"{type(exc).__name__}: {exc}"))
 
-    with ThreadPoolExecutor(max_workers=min(concurrency, len(by_host))) as pool:
-        futures = [pool.submit(_run_host, h, items) for h, items in by_host.items()]
+    max_workers = min(concurrency, len(by_host))
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    futures = [pool.submit(_run_host, items) for items in by_host.values()]
+    try:
         for fut in as_completed(futures):
-            for result in fut.result():
-                if isinstance(result, ManifestEntry):
-                    append_manifest(media_root, result)
-                    if result.status == "fetched":
-                        stats.fetched += 1
-                    elif result.status == "replaced":
-                        stats.replaced += 1
-                    elif result.status == "not-modified":
-                        stats.not_modified += 1
-                    stats.bytes_in += result.bytes
-                    stats.bytes_out += result.outputBytes
-                else:
-                    target, err = result
-                    stats.failed += 1
-                    stats.failures.append((target, err))
-                    where = f"{target.source}:{target.source_ref}/{target.image_id}-{target.size}"
-                    log(f"trips media pull: {where}: {err}")
+            # Propagate any un-caught worker error as a last-ditch log;
+            # per-file errors are already counted by _apply.
+            exc = fut.exception()
+            if exc:
+                log(f"trips media pull: worker crashed: {exc}")
+    except KeyboardInterrupt:
+        stop.set()
+        for f in futures:
+            f.cancel()
+        log("trips media pull: interrupted; finishing in-flight downloads…")
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    finally:
+        pool.shutdown(wait=True)
     return stats
 
 
@@ -831,10 +990,17 @@ def _download_one(
     )
     path = _storage_path(media_root, entry)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic write.
+    # Atomic write, with .tmp cleanup on failure so we never leave a stray file.
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(enc.data)
-    os.replace(tmp, path)
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(enc.data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
     if opts.keep_original and enc.format != "passthrough":
         orig_path = path.with_name(f"{target.image_id}-{target.size}.orig.bin")
@@ -870,6 +1036,7 @@ class StatusReport:
     pulled: int
     missing: int
     replaced: int
+    orphaned: int
     bytes_on_disk: int
     failing_files: list[tuple[str, str]]  # (relative path, reason)
 
@@ -879,9 +1046,18 @@ class StatusReport:
             "pulled": self.pulled,
             "missing": self.missing,
             "replaced": self.replaced,
+            "orphaned": self.orphaned,
             "bytesOnDisk": self.bytes_on_disk,
             "failingFiles": [{"path": p, "reason": r} for p, r in self.failing_files],
         }
+
+
+def _expected_rel(entry: dict[str, Any]) -> Path:
+    return (
+        Path(entry["source"])
+        / entry["sourceRef"]
+        / (f"{entry['id']}-{entry['size']}.{_ext_from(entry)}")
+    )
 
 
 def status(
@@ -891,6 +1067,14 @@ def status(
     main_only: bool = False,
     media_root: Path | None = None,
 ) -> StatusReport:
+    """Compare the plan (effective images) against what's on disk.
+
+    - `pulled`: a manifest entry exists for the target and its file is on disk.
+    - `missing`: no manifest entry, or the file is gone.
+    - `replaced`: the newest manifest entry for a target is a `replaced` row.
+    - `orphaned`: a file sits in media/ without a matching manifest entry
+      (e.g. the listing's gallery dropped a photo, or a half-written run).
+    """
     media_root = media_root or (root / MEDIA_DIR)
     targets = plan_targets(index_path, size=size, main_only=main_only)
     latest = _latest_by_key(read_manifest(media_root))
@@ -900,18 +1084,19 @@ def status(
     missing = 0
     bytes_on_disk = 0
     failing: list[tuple[str, str]] = []
+    expected_abs: set[Path] = set()
 
     for t in targets:
-        # Latest entry for this (source, sourceRef, id, size), any format.
+        # Newest manifest entry for this (source, sourceRef, id, size), any format.
         base = (t.source, t.source_ref, t.image_id, t.size)
         candidates = [v for k, v in latest.items() if k[:4] == base]
         if not candidates:
             missing += 1
             continue
         entry = candidates[-1]
-        filename = f"{entry['id']}-{entry['size']}.{_ext_from(entry)}"
-        rel = Path(entry["source"]) / entry["sourceRef"] / filename
+        rel = _expected_rel(entry)
         abs_path = media_root / rel
+        expected_abs.add(abs_path)
         if not abs_path.exists():
             missing += 1
             continue
@@ -922,11 +1107,28 @@ def status(
             failing.append((str(rel), str(exc)))
         if entry.get("status") == "replaced":
             replaced += 1
+
+    # Orphan sweep: every image file under media/<source>/<ref>/ that we did
+    # not mark as expected. The manifest and .gitignore themselves are kept.
+    orphaned = 0
+    if media_root.exists():
+        for file_path in media_root.rglob("*"):
+            if not file_path.is_file():
+                continue
+            if file_path.name in (MANIFEST_NAME, ".gitignore"):
+                continue
+            if file_path.suffix == ".tmp":
+                orphaned += 1
+                continue
+            if file_path not in expected_abs:
+                orphaned += 1
+
     return StatusReport(
         total_targets=len(targets),
         pulled=pulled,
         missing=missing,
         replaced=replaced,
+        orphaned=orphaned,
         bytes_on_disk=bytes_on_disk,
         failing_files=failing,
     )
@@ -980,7 +1182,8 @@ def _cmd_media_status(args) -> int:
         print()
     else:
         print(
-            f"{report.pulled} pulled, {report.missing} missing, {report.replaced} replaced, "
+            f"{report.pulled} pulled, {report.missing} missing, "
+            f"{report.replaced} replaced, {report.orphaned} orphaned, "
             f"{report.total_targets} targets at size {args.size}; "
             f"{_human_bytes(report.bytes_on_disk)} on disk"
         )

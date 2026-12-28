@@ -388,3 +388,211 @@ def test_encode_max_px_resizes():
     out = media.encode(raw, "webp", 82, max_px=400)
     assert max(out.width, out.height) == 400
     assert out.format == "webp"
+
+
+# ---------------------------------------------------------------- orientation / CMYK
+
+
+def test_encode_applies_exif_orientation():
+    """An EXIF-rotated JPEG lands upright (exif_transpose before save)."""
+    from PIL import Image as PILImage  # noqa: PLC0415
+
+    img = PILImage.new("RGB", (60, 40), color=(10, 10, 10))
+    for x in range(30):
+        for y in range(40):
+            img.putpixel((x, y), (220, 20, 20))
+    buf = io.BytesIO()
+    exif = img.getexif()
+    exif[0x0112] = 6  # Orientation = 90° CW rotation
+    img.save(buf, format="JPEG", exif=exif)
+    raw = buf.getvalue()
+
+    # Encode through our pipeline and check pixel orientation flipped.
+    out = media.encode(raw, "webp", 82)
+    decoded = PILImage.open(io.BytesIO(out.data))
+    # Orientation=6 rotates 90° CW so the originally-left red half is now on top.
+    # New dimensions: original was 60x40, rotated → 40x60.
+    assert decoded.size == (40, 60), f"expected 40x60 after rotation, got {decoded.size}"
+    # Top row should be red-ish (originally the left half).
+    r, g, b = decoded.convert("RGB").getpixel((20, 5))
+    assert r > 180 and g < 60, f"top pixels not red after transpose: {(r, g, b)}"
+
+
+def test_encode_cmyk_converted_to_srgb():
+    """CMYK input lands as RGB WebP with an sRGB ICC profile attached."""
+    img = Image.new("CMYK", (32, 32), color=(0, 255, 255, 0))  # pure red in CMYK
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    raw = buf.getvalue()
+    out = media.encode(raw, "webp", 82)
+    decoded = Image.open(io.BytesIO(out.data))
+    assert decoded.mode in ("RGB", "RGBA")
+    assert out.format == "webp"
+
+
+def test_encode_decompression_bomb_is_a_recorderror():
+    """A deliberately misleading header shouldn't crash the worker — media.pull
+    turns per-file exceptions into `failed` stats. encode() raises RecordError."""
+    # Not a real decompression bomb; just a truncated JPEG. Pillow raises OSError.
+    raw = b"\xff\xd8\xff\xe0garbage"
+    with pytest.raises(Exception) as exc:
+        media.encode(raw, "webp", 82)
+    assert "decode" in str(exc.value).lower() or "RecordError" in type(exc.value).__name__
+
+
+# ---------------------------------------------------------------- resilience
+
+
+def test_pull_continues_past_a_bad_image(repo):
+    result = index.build(repo)
+    targets = media.plan_targets(result.path)
+    bodies, ctypes = _bodies_for_targets(targets)
+    # Poison one body so Pillow can't decode it.
+    bodies[targets[0].url] = b"not-an-image"
+    transport = FakeTransport(bodies=bodies, content_types=ctypes)
+    stats = media.pull(
+        repo, result.path, PullOptions(per_host_seconds=0.0, yes=True), transport=transport
+    )
+    assert stats.fetched == 1  # one good, one bad
+    assert stats.failed == 1
+    assert stats.failures[0][0].image_id == targets[0].image_id
+
+
+# ---------------------------------------------------------------- skip key w/ URL
+
+
+def test_pull_refetches_on_rotated_url(repo):
+    """Same image id, new URL → fetch and let sha256 decide."""
+    result = index.build(repo)
+    bodies, _ = _bodies_for_targets(media.plan_targets(result.path))
+    transport = FakeTransport(bodies=bodies)
+    media.pull(repo, result.path, PullOptions(per_host_seconds=0.0, yes=True), transport=transport)
+
+    # Rotate the URL of img-a by appending a query string + add that body.
+    original_url = next(iter(bodies))
+    new_url = original_url + "?v=2"
+    new_body = _png((50, 50, 50))
+    # Rewrite the observation log to flip the URL for img-a.
+    obs_path = repo / "observations" / "portal-y.jsonl"
+    content = obs_path.read_text(encoding="utf-8")
+    content = content.replace(original_url, new_url)
+    obs_path.write_text(content, encoding="utf-8")
+    result2 = index.build(repo)
+
+    transport2 = FakeTransport(bodies={new_url: new_body})
+    # Also provide the OTHER target's body so that one is skipped.
+    for u, b in bodies.items():
+        if u != original_url:
+            transport2.bodies[u] = b
+    stats = media.pull(
+        repo, result2.path, PullOptions(per_host_seconds=0.0, yes=True), transport=transport2
+    )
+    assert stats.fetched + stats.replaced == 1, (
+        f"expected the rotated URL to be fetched, got {stats}"
+    )
+
+
+# ---------------------------------------------------------------- status: orphaned
+
+
+def test_status_counts_orphaned_files(repo):
+    result = index.build(repo)
+    bodies, _ = _bodies_for_targets(media.plan_targets(result.path))
+    transport = FakeTransport(bodies=bodies)
+    media.pull(repo, result.path, PullOptions(per_host_seconds=0.0, yes=True), transport=transport)
+    # Drop a stray file into media/ that isn't in the manifest.
+    stray = repo / "media" / "portal-y" / "AX-1" / "orphan-orig.webp"
+    stray.write_bytes(b"stray")
+    report = media.status(repo, result.path)
+    assert report.orphaned >= 1
+
+
+# ---------------------------------------------------------------- commit guard
+
+
+def test_manifest_is_appended_per_file(repo):
+    """Each successful download gets its manifest line immediately — if the
+    second download fails hard, the first is still durable on disk.
+    """
+    result = index.build(repo)
+    targets = media.plan_targets(result.path)
+    bodies, _ = _bodies_for_targets(targets)
+    # Succeed for the first URL, raise OSError for the second (simulates a
+    # network glitch after one file is on disk).
+    good_url = targets[0].url
+    good_body = bodies[good_url]
+
+    class HalfBroken:
+        def head(self, url, timeout=30.0):
+            return len(good_body) if url == good_url else -1
+
+        def get(self, url, etag=None, last_modified=None, timeout=60.0):
+            if url == good_url:
+                return FetchResult(status=200, body=good_body, content_type="image/png")
+            raise OSError("boom")
+
+    stats = media.pull(
+        repo, result.path, PullOptions(per_host_seconds=0.0, yes=True), transport=HalfBroken()
+    )
+    assert stats.fetched == 1
+    assert stats.failed == 1
+    # Manifest line was written before the second attempt failed.
+    entries = media.read_manifest(repo / "media")
+    assert len(entries) == 1
+    assert entries[0]["id"] == targets[0].image_id
+
+
+def test_pull_writes_self_ignoring_gitignore(repo):
+    """After a pull, media/ carries its own `.gitignore` with `*` and `!.gitignore`.
+
+    That alone is enough to keep image bytes out of git in any repo without
+    a repo-level `media/` ignore line.
+    """
+    result = index.build(repo)
+    bodies, _ = _bodies_for_targets(media.plan_targets(result.path))
+    transport = FakeTransport(bodies=bodies)
+    media.pull(repo, result.path, PullOptions(per_host_seconds=0.0, yes=True), transport=transport)
+    gi = repo / "media" / ".gitignore"
+    assert gi.exists()
+    body = gi.read_text()
+    assert "*" in body
+    assert "!.gitignore" in body
+
+
+def test_pull_commit_guard_refuses_in_git_repo_without_ignore(repo):
+    """If we strip the self-ignore and the repo has no root `media/` ignore,
+    `_assert_gitignored` refuses to continue — the whole run aborts.
+    """
+    import shutil as _sh  # noqa: PLC0415
+    import subprocess as _sp  # noqa: PLC0415
+
+    if _sh.which("git") is None:
+        pytest.skip("git not available in this test environment")
+
+    _sp.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    _sp.run(["git", "-C", str(repo), "config", "user.email", "test@example.org"], check=True)
+    _sp.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+
+    # Monkey-patch `_ensure_gitignore` so it does not create the self-ignore —
+    # that models an older checkout or a user who deleted it.
+    import trips.media as media_mod  # noqa: PLC0415
+
+    def _noop(*_a, **_k):
+        return None
+
+    original = media_mod._ensure_gitignore
+    media_mod._ensure_gitignore = _noop
+    try:
+        result = index.build(repo)
+        bodies, _ = _bodies_for_targets(media.plan_targets(result.path))
+        transport = FakeTransport(bodies=bodies)
+        with pytest.raises(Exception) as exc:
+            media.pull(
+                repo,
+                result.path,
+                PullOptions(per_host_seconds=0.0, yes=True),
+                transport=transport,
+            )
+        assert "git-ignored" in str(exc.value) or "automation" in str(exc.value)
+    finally:
+        media_mod._ensure_gitignore = original

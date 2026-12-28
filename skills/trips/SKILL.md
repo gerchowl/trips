@@ -96,8 +96,17 @@ detection.
 - `--dry-run` prints a HEAD-based size estimate. Above 500 MB, the real
   pull refuses without `--yes` (override with `--yes-threshold MB`).
 - Narrow with `--only <effective-id>`, `--main-only`, `--max-files N`.
-- `trips media status` reports counts (pulled, missing, replaced) and
-  bytes on disk.
+- `trips media status` reports counts (pulled, missing, replaced,
+  **orphaned** = files under `media/` with no matching manifest entry)
+  and bytes on disk.
+- Durability: each manifest line is flushed+fsync'd right after its file
+  lands on disk, so a Ctrl-C mid-run leaves a usable manifest and the
+  next run resumes from there. Per-file errors (decode failures, HTTP
+  errors, decompression bombs) are logged and counted; the run goes on.
+- Orientation: EXIF Orientation is applied before EXIF is stripped
+  (`Orientation=6` lands upright). CMYK is converted to sRGB. Skip key:
+  `(source, sourceRef, id, size, format, url)` — a rotated CDN URL is
+  always fetched and its bytes compared.
 
 Copyright: photos belong to the agency/owner. The local cache is for
 personal use only; never commit, never upload to a shared or public
@@ -106,20 +115,26 @@ the bytes.
 
 ## What's changed (`trips diff --since`)
 
-`trips diff --since <YYYY-MM-DD>` (or `--since last` with `--mark`) lists
-what moved since that moment: new / removed listings, changed effective
-fields with provenance, newly blocked or freed nights, week-price deltas
-per `(currency, basis)`, added or removed photos. `--json` for machine
-output. The "before" state is the fold of observations with `seenAt <
-since`; the "after" state folds all observations — same semantics as
-`trips show`.
+`trips diff --since <YYYY-MM-DD|last|ISO>` lists what moved since that
+moment: new / removed listings, changed effective fields with
+provenance, newly blocked or freed nights, week-price deltas per
+`(currency, basis)`, added or removed photos. The default output starts
+with a summary line (counts by kind); `--verbose` adds names/localities
+for added or removed listings. `--json [--pretty]` emits a versioned
+envelope `{version, since, until, summary, changes}`. `--mark` stores
+the run's end timestamp (full `YYYY-MM-DDTHH:MM:SSZ`) in the gitignored
+`.trips-state/diff-last` so the next call can use `--since last`. The
+"before" state folds observations with `seenAt < since`; "after" folds
+all — same semantics as `trips show`.
 
 ## Export a snapshot (`trips export`)
 
-`trips export --out DIR` writes `DIR/trips-export.json`: a versioned JSON
-contract (see `.trips/schemas/export.md`) for frontends — one record per
-effective id with fields+provenance, conflicts, availability per night,
-current prices, walks, and the gallery (local `media/` path when
-`trips media pull` has fetched that size, remote URL otherwise).
-Deterministic: sorted everywhere; `--stamp <iso>` pins `generatedAt` for
-reproducible snapshots.
+`trips export --out DIR` writes `DIR/trips-export.json`: a versioned
+JSON contract (see `.trips/schemas/export.md`) for frontends — one
+record per effective id with fields+provenance, conflicts, availability
+per night, current prices (`includes` as an array), walks, and the
+gallery (local `media/` path when `trips media pull` has fetched that
+size, remote URL otherwise; emitted only in the top-level `images`
+list, never duplicated in `fields`). Deterministic and compact by
+default; pass `--pretty` for 2-space indent, `--stamp <iso>` to pin
+`generatedAt`.

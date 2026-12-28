@@ -31,16 +31,18 @@ from pathlib import Path
 from typing import Any
 
 from . import index, seasons, views
-from .observations import iter_log, view_of
 from .records import (
     RecordError,
     canonical_json,
-    content_hash,
-    normalize_seen_at,
     read_frontmatter,
 )
 
-LAST_MARKER = ".trips-diff-last"
+# Diff state lives under a self-ignoring dir, like media/, so the marker is
+# never committed. The dir carries its own .gitignore (`*\n!.gitignore\n`).
+STATE_DIR = ".trips-state"
+LAST_MARKER_NAME = "diff-last"
+STATE_GITIGNORE_BODY = "# auto-written by `trips diff --mark`; do not commit.\n*\n!.gitignore\n"
+DIFF_JSON_VERSION = "1.0.0"
 # Fields that always churn / are channel-specific; not reported as changes.
 DIFF_FIELD_IGNORE = {"url", "technicalName"}
 
@@ -326,56 +328,88 @@ def compute_changes(before: EffectiveState, after: EffectiveState) -> list[Chang
 # ---------------------------------------------------------------- entry
 
 
+def _marker_path(root: Path) -> Path:
+    return root / STATE_DIR / LAST_MARKER_NAME
+
+
+def _ensure_state_dir(root: Path) -> None:
+    state = root / STATE_DIR
+    state.mkdir(parents=True, exist_ok=True)
+    gi = state / ".gitignore"
+    if not gi.exists() or gi.read_text(encoding="utf-8") != STATE_GITIGNORE_BODY:
+        gi.write_text(STATE_GITIGNORE_BODY, encoding="utf-8")
+
+
 def _parse_since(value: str, root: Path) -> datetime:
-    """`last` reads the marker file; else parse as YYYY-MM-DD (start of day UTC)."""
+    """`last` reads the marker; else parse as YYYY-MM-DD or full ISO 8601 UTC.
+
+    Marker files from `--mark` carry a full UTC `YYYY-MM-DDTHH:MM:SSZ`
+    stamp (set on successful completion). A date-only value is treated as
+    start-of-day UTC. The single-ISO-day format stays compatible with
+    earlier marker files.
+    """
     if value == "last":
-        marker = root / LAST_MARKER
+        marker = _marker_path(root)
         if not marker.exists():
             raise RecordError(
-                "--since last: no previous run marker (.trips-diff-last) — "
-                "pass --since <YYYY-MM-DD> for the first run"
+                f"--since last: no previous run marker ({marker.relative_to(root)}) — "
+                "pass --since <YYYY-MM-DD> for the first run, with --mark to record it"
             )
         value = marker.read_text(encoding="utf-8").strip()
-    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-        raise RecordError(f"--since: expected YYYY-MM-DD or `last`: {value!r}")
-    return datetime.fromisoformat(value + "T00:00:00+00:00")
+    # Accept either `YYYY-MM-DD` or a full ISO 8601 UTC `...Z` stamp.
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return datetime.fromisoformat(value + "T00:00:00+00:00")
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt
+    except ValueError as exc:
+        raise RecordError(
+            f"--since: expected YYYY-MM-DD, `last` or an ISO 8601 UTC stamp: {value!r}"
+        ) from exc
 
 
-def _read_observations(root: Path) -> list[dict[str, Any]]:
-    """All observations, validated to the same level as `trips index`."""
-    out: list[dict[str, Any]] = []
+def _read_observations(root: Path, strict: bool = False) -> list[dict[str, Any]]:
+    """All observations, read through the same path as `trips index`.
+
+    Delegates to `index.iter_observations`, so any change-detection and
+    stubs that storage v2 (#21/#25) adds flow through here automatically.
+    With `strict=True`, a bad line raises `RecordError`.
+    """
     problems: list[str] = []
-    for path in sorted(root.glob("observations/*.jsonl")):
-        for _line_no, obs in iter_log(path, problems=problems):
-            try:
-                fields = obs.get("fields")
-                if not isinstance(fields, dict):
-                    continue
-                out.append(
-                    {
-                        "source": str(obs["source"]),
-                        "sourceRef": str(obs["sourceRef"]),
-                        "view": view_of(obs),
-                        "seenAt": normalize_seen_at(obs["seenAt"]),
-                        "fields": fields,
-                        "availability": obs.get("availability"),
-                        "prices": obs.get("prices"),
-                        "hash": obs.get("hash")
-                        or content_hash(fields, obs.get("availability"), obs.get("prices")),
-                    }
-                )
-            except (KeyError, RecordError, ValueError, TypeError):
-                continue
+    out = [obs for _rel, _line, obs in index.iter_observations(root, problems)]
+    if strict and problems:
+        raise RecordError("; ".join(problems))
     return out
 
 
-def _write_marker(root: Path) -> None:
-    today = datetime.now(UTC).strftime("%Y-%m-%d")
-    (root / LAST_MARKER).write_text(today + "\n", encoding="utf-8")
+def _write_marker(root: Path, moment: datetime) -> None:
+    _ensure_state_dir(root)
+    stamp = moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _marker_path(root).write_text(stamp + "\n", encoding="utf-8")
 
 
-def _format_text(changes: list[Change], since: datetime) -> str:
-    lines = [f"since {since.date().isoformat()}  ({len(changes)} change(s))"]
+def _summary_counts(changes: list[Change]) -> dict[str, int]:
+    """Count changes by kind, keyed by stable names (same keys the JSON uses)."""
+    out: dict[str, int] = {}
+    for c in changes:
+        out[c.kind] = out.get(c.kind, 0) + 1
+    return out
+
+
+def _format_text(changes: list[Change], since: datetime, until: datetime, verbose: bool) -> str:
+    counts = _summary_counts(changes)
+    total = sum(counts.values())
+    header = (
+        f"since {since.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+        f" → {until.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+        f"  ({total} change(s))"
+    )
+    lines = [header]
+    if counts:
+        parts = [f"{counts[k]} {k}" for k in sorted(counts)]
+        lines.append("  " + ", ".join(parts))
     by_id: dict[str, list[Change]] = {}
     for c in changes:
         by_id.setdefault(c.id, []).append(c)
@@ -385,13 +419,19 @@ def _format_text(changes: list[Change], since: datetime) -> str:
         for c in by_id[eid]:
             d = c.detail
             if c.kind == "listing-added":
-                name = d.get("name") or "-"
-                loc = d.get("locality") or "-"
-                lines.append(f"  + listing added — {name}, {loc}")
+                if verbose:
+                    name = d.get("name") or "-"
+                    loc = d.get("locality") or "-"
+                    lines.append(f"  + listing added — {name}, {loc}")
+                else:
+                    lines.append("  + listing added")
             elif c.kind == "listing-removed":
-                name = d.get("name") or "-"
-                loc = d.get("locality") or "-"
-                lines.append(f"  - listing removed — {name}, {loc}")
+                if verbose:
+                    name = d.get("name") or "-"
+                    loc = d.get("locality") or "-"
+                    lines.append(f"  - listing removed — {name}, {loc}")
+                else:
+                    lines.append("  - listing removed")
             elif c.kind == "field-changed":
                 before = _oneline(d.get("before"))
                 after = _oneline(d.get("after"))
@@ -437,19 +477,37 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     except RecordError as exc:
         print(f"trips diff: {exc}", file=sys.stderr)
         return 1
-    all_obs = _read_observations(root)
-    since_iso = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        all_obs = _read_observations(root, strict=args.strict)
+    except RecordError as exc:
+        print(f"trips diff: --strict: {exc}", file=sys.stderr)
+        return 1
+    until = datetime.now(UTC)
+    since_iso = since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     before_obs = [o for o in all_obs if o["seenAt"] < since_iso]
     before = _state_from_observations(root, before_obs)
     after = _state_from_observations(root, all_obs)
     changes = compute_changes(before, after)
+    counts = _summary_counts(changes)
     if args.json:
-        json.dump([c.as_dict() for c in changes], sys.stdout, indent=2, ensure_ascii=False)
+        payload = {
+            "version": DIFF_JSON_VERSION,
+            "since": since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "until": until.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "summary": {"total": sum(counts.values()), **counts},
+            "changes": [c.as_dict() for c in changes],
+        }
+        json.dump(
+            payload,
+            sys.stdout,
+            indent=2 if args.pretty else None,
+            ensure_ascii=False,
+        )
         print()
     else:
-        print(_format_text(changes, since))
+        print(_format_text(changes, since, until, args.verbose))
     if args.mark:
-        _write_marker(root)
+        _write_marker(root, until)
     return 0
 
 
@@ -461,13 +519,23 @@ def register(sub) -> None:
     p.add_argument(
         "--since",
         required=True,
-        metavar="DATE|last",
-        help="YYYY-MM-DD (UTC start of day) or `last` for the previous --mark marker",
+        metavar="DATE|last|ISO",
+        help="YYYY-MM-DD (UTC start of day), `last` (previous --mark), or an ISO 8601 UTC stamp",
     )
     p.add_argument("--json", action="store_true")
     p.add_argument(
+        "--pretty",
+        action="store_true",
+        help="with --json, pretty-print (two-space indent); default is compact",
+    )
+    p.add_argument(
+        "--verbose",
+        action="store_true",
+        help="print listing-added / listing-removed details (name, locality)",
+    )
+    p.add_argument(
         "--mark",
         action="store_true",
-        help="after a successful run, write today's date to .trips-diff-last",
+        help=f"on success, write the run's end timestamp to {STATE_DIR}/{LAST_MARKER_NAME}",
     )
     p.set_defaults(func=_cmd_diff)

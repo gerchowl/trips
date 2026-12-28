@@ -12,6 +12,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -153,8 +154,20 @@ def _json_or_none(value: Any) -> str | None:
     return None if value is None else canonical_json(value)
 
 
-def _observation_rows(root: Path, problems: list[str]) -> list[tuple]:
-    rows = []
+def iter_observations(
+    root: Path, problems: list[str] | None = None
+) -> Iterator[tuple[str, int, dict[str, Any]]]:
+    """Yield `(relpath, line_no, obs_dict)` for every observation under `root`.
+
+    The single source of truth for "read all observations": shared by the
+    index build and by `trips diff`. A broken line is appended to `problems`
+    (when the caller passes one) and skipped; with no `problems` list, bad
+    lines are silently dropped (callers that want errors pass the list).
+    Every yielded dict carries normalized `seenAt` (UTC Z), computed `hash`
+    (when absent), and `view`.
+    """
+    if problems is None:
+        problems = []
     for path in sorted(root.glob("observations/*.jsonl")):
         rel = path.relative_to(root).as_posix()
         for line_no, obs in iter_log(path, problems=problems):
@@ -162,30 +175,50 @@ def _observation_rows(root: Path, problems: list[str]) -> list[tuple]:
                 fields = obs["fields"]
                 if not isinstance(fields, dict):
                     raise RecordError("fields is not an object")
-                geo = geo_of(fields)
-                rows.append(
-                    (
-                        str(obs["source"]),
-                        str(obs["sourceRef"]),
-                        view_of(obs),
-                        normalize_seen_at(obs["seenAt"]),
-                        obs.get("hash")
-                        or content_hash(fields, obs.get("availability"), obs.get("prices")),
-                        name_of(fields),
-                        geo[0] if geo else None,
-                        geo[1] if geo else None,
-                        int_or_none(fields.get("beds")),
-                        int_or_none(fields.get("bedrooms")),
-                        int_or_none(fields.get("maxGuests")),
-                        canonical_json(fields),
-                        _json_or_none(obs.get("availability")),
-                        _json_or_none(obs.get("prices")),
-                        rel,
-                        line_no,
-                    )
-                )
+                normalized = {
+                    "source": str(obs["source"]),
+                    "sourceRef": str(obs["sourceRef"]),
+                    "view": view_of(obs),
+                    "seenAt": normalize_seen_at(obs["seenAt"]),
+                    "hash": obs.get("hash")
+                    or content_hash(fields, obs.get("availability"), obs.get("prices")),
+                    "fields": fields,
+                    "availability": obs.get("availability"),
+                    "prices": obs.get("prices"),
+                }
+                yield rel, line_no, normalized
             except (KeyError, RecordError, ValueError, TypeError) as exc:
                 problems.append(f"{rel}:{line_no}: skipped ({exc})")
+
+
+def _observation_rows(root: Path, problems: list[str]) -> list[tuple]:
+    rows = []
+    for rel, line_no, obs in iter_observations(root, problems):
+        try:
+            fields = obs["fields"]
+            geo = geo_of(fields)
+            rows.append(
+                (
+                    obs["source"],
+                    obs["sourceRef"],
+                    obs["view"],
+                    obs["seenAt"],
+                    obs["hash"],
+                    name_of(fields),
+                    geo[0] if geo else None,
+                    geo[1] if geo else None,
+                    int_or_none(fields.get("beds")),
+                    int_or_none(fields.get("bedrooms")),
+                    int_or_none(fields.get("maxGuests")),
+                    canonical_json(fields),
+                    _json_or_none(obs.get("availability")),
+                    _json_or_none(obs.get("prices")),
+                    rel,
+                    line_no,
+                )
+            )
+        except (KeyError, RecordError, ValueError, TypeError) as exc:
+            problems.append(f"{rel}:{line_no}: skipped ({exc})")
     return rows
 
 

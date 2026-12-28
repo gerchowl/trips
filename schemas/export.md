@@ -23,8 +23,9 @@ without access to the index.
   a doc/semantics fix. Current: **1.0.0**.
 - `generatedAt` is UTC `...Z`. Pass `--stamp <iso>` to pin it (reproducible
   snapshots).
-- Output is `sort_keys=True` JSON with 2-space indent; the same index
-  always produces byte-for-byte the same file (modulo `generatedAt`).
+- Output is `sort_keys=True` JSON, compact by default (no whitespace) —
+  pass `--pretty` for 2-space indent. The same index always produces
+  byte-for-byte the same file (modulo `generatedAt`).
 
 ## Record
 
@@ -46,7 +47,7 @@ Shape of one entry in `records`:
 | `status` | string \| null | place frontmatter's `status` |
 | `score` | number \| null | `lastScore` from the place file |
 | `lastSeen` | string \| null | newest observation `seenAt` of any aliased listing |
-| `fields` | Field[] | every effective field with provenance (see below) |
+| `fields` | Field[] | every effective field with provenance (see below); `images` is **not** in this list — it has its own top-level array |
 | `conflicts` | Conflict[] | place-file override + listing-vs-listing disagreements |
 | `listings` | Listing[] | aliased listings (source, sourceRef, views seen, lastSeen) |
 | `availability` | Night[] | one row per observable night (see below) |
@@ -104,10 +105,13 @@ date as a bookable start.
 ```json
 {"kind": "week", "checkin": "2027-02-13", "nights": 7,
  "amount": 1800.0, "currency": "CHF", "basis": "bare-rent",
- "includes": "[\"rent\"]", "isoWeek": "2027-W07", "seasonTag": "winter-peak",
+ "includes": ["rent"], "isoWeek": "2027-W07", "seasonTag": "winter-peak",
  "status": "current", "seenAt": "2027-01-02T10:00:00Z",
  "source": "rentalp", "sourceRef": "..."}
 ```
+
+`includes` is a JSON array (parsed from the SQLite column's canonical-JSON
+string on export); null when the entry carried no `includes`.
 
 Currencies and bases are never mixed by the fold: one row = one `(currency,
 basis)`. `kind` is `week`, `cheapest`, `quote`, `period`, `search-suggestion`

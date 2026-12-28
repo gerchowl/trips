@@ -33,6 +33,19 @@ CONTRACT_VERSION = "1.0.0"
 EXPORT_FILE = "trips-export.json"
 
 
+def _parse_includes(value: Any) -> Any:
+    """`current_prices` passes `includes` through as a canonical-JSON string
+    (because that's how the SQLite column stores it). The GUI wants an
+    array, so parse it; pass non-strings through unchanged.
+    """
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
 # ---------------------------------------------------------------- shape
 
 
@@ -121,7 +134,12 @@ def _record_dict(
             "fromView": r["fromView"],
             "seenAt": r["seenAt"],
         }
-        for r in con.execute("SELECT * FROM effective_fields WHERE id=? ORDER BY field", (eid,))
+        # `images` is emitted at the top level of the record instead, so the
+        # same list does not appear twice in one record.
+        for r in con.execute(
+            "SELECT * FROM effective_fields WHERE id=? AND field != 'images' ORDER BY field",
+            (eid,),
+        )
     ]
     conflicts = [
         {
@@ -174,7 +192,7 @@ def _record_dict(
             "amount": p["amount"],
             "currency": p["currency"],
             "basis": p["basis"],
-            "includes": p.get("includes"),
+            "includes": _parse_includes(p.get("includes")),
             "isoWeek": p["isoWeek"],
             "seasonTag": p["seasonTag"],
             "status": p["status"],
@@ -244,13 +262,22 @@ def build_export(
         for row in con.execute("SELECT * FROM effective ORDER BY id"):
             row_d = dict(row)
             record = _record_dict(con, row_d["id"], row_d, walks)
-            # Attach images (gallery) with local path when pulled.
-            images_field = next((f for f in record["fields"] if f["field"] == "images"), None)
+            # Attach images (gallery) with local path when pulled. Read
+            # `images` directly from effective_fields so _record_dict can
+            # safely drop it from its `fields` list (no double emission).
+            images_row = con.execute(
+                "SELECT value, fromSource, fromRef FROM effective_fields "
+                "WHERE id=? AND field='images'",
+                (row_d["id"],),
+            ).fetchone()
             images_out: list[dict[str, Any]] = []
-            if images_field is not None:
-                value = images_field["value"]
-                src = images_field.get("fromSource")
-                ref = images_field.get("fromRef")
+            if images_row:
+                try:
+                    value = json.loads(images_row["value"])
+                except json.JSONDecodeError:
+                    value = None
+                src = images_row["fromSource"]
+                ref = images_row["fromRef"]
                 if isinstance(value, list) and src and ref:
                     for img in value:
                         if isinstance(img, dict):
@@ -280,17 +307,23 @@ def write_export(
     strict: bool = False,
     media_root: Path | None = None,
     stamp: str | None = None,
+    pretty: bool = False,
 ) -> tuple[Path, int, str]:
     """Write `out_dir/trips-export.json` atomically. Returns (path, bytes, sha256).
 
     `stamp` overrides `contract.generatedAt` (so tests get a stable hash).
+    `pretty` indents with 2 spaces for human-readable snapshots; the default
+    is compact JSON (smaller, faster to parse).
     """
     idx = index.build(root, strict=strict)
     out_dir.mkdir(parents=True, exist_ok=True)
     data = build_export(root, idx.path, out_dir, media_root=media_root)
     if stamp is not None:
         data["contract"]["generatedAt"] = stamp
-    body = json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
+    if pretty:
+        body = json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
+    else:
+        body = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     path = out_dir / EXPORT_FILE
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(body + "\n", encoding="utf-8")
@@ -306,6 +339,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             Path(args.out),
             strict=args.strict,
             stamp=args.stamp,
+            pretty=args.pretty,
         )
     except RecordError as exc:
         print(f"trips export: {exc}", file=sys.stderr)
@@ -324,5 +358,10 @@ def register(sub) -> None:
         "--stamp",
         default=None,
         help="override contract.generatedAt (for reproducible snapshots)",
+    )
+    p.add_argument(
+        "--pretty",
+        action="store_true",
+        help="2-space indent (readable); default is compact JSON",
     )
     p.set_defaults(func=_cmd_export)
