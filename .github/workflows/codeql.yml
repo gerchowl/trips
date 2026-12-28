@@ -45,6 +45,7 @@ on:  # yamllint disable-line rule:truthy
     branches:
       - main
     paths:
+      - '**.py'
       - '.github/workflows/**'
   schedule:
     - cron: '15 2 * * 1'  # Monday at 02:15 UTC
@@ -75,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: ['actions']
+        language: ['python', 'actions']
 
     steps:
       - name: Checkout repository

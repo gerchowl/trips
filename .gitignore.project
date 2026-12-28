@@ -11,3 +11,8 @@
 
 # trips
 /result
+/result-*
+__pycache__/
+# trips index (derived, rebuilt by `trips index`)
+.trips-index.sqlite
+.trips-index.*.tmp
