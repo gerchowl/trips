@@ -7,6 +7,7 @@ file is reported and skipped, never fatal (unless strict).
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import sys
@@ -15,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import seasons, views
 from .observations import iter_log, view_of
 from .records import (
     SLUG_RE,
@@ -32,7 +34,8 @@ from .records import (
 
 INDEX_NAME = ".trips-index.sqlite"
 
-SCHEMA = """
+SCHEMA = (
+    """
 CREATE TABLE places (
   slug TEXT PRIMARY KEY,
   destination TEXT NOT NULL,
@@ -77,6 +80,8 @@ CREATE TABLE observations (
 );
 CREATE INDEX observations_ref ON observations (source, sourceRef, view, seenAt);
 """
+    + views.SCHEMA
+)
 
 
 @dataclass
@@ -184,6 +189,61 @@ def _observation_rows(root: Path, problems: list[str]) -> list[tuple]:
     return rows
 
 
+def _destination_boxes(root: Path, problems: list[str]) -> dict[str, tuple]:
+    boxes = {}
+    for readme in sorted(root.glob("destinations/*/README.md")):
+        rel = readme.relative_to(root).as_posix()
+        try:
+            meta = read_frontmatter(readme) or {}
+        except (RecordError, UnicodeDecodeError, ValueError, TypeError) as exc:
+            problems.append(f"skipped {rel}: {exc}")
+            continue
+        bbox = meta.get("bbox")
+        if bbox is None:
+            continue
+        try:
+            s, w, n, e = (float(v) for v in bbox)
+            if not (s < n and w < e):
+                raise ValueError("south<north and west<east required")
+        except (TypeError, ValueError) as exc:
+            problems.append(f"{rel}: bbox ignored ({exc})")
+            continue
+        boxes[readme.parent.name] = (s, w, n, e)
+    return boxes
+
+
+def _view_rows(
+    root: Path,
+    places: list[tuple],
+    aliases: list[tuple],
+    observations: list[tuple],
+    problems: list[str],
+) -> dict[str, list[tuple]]:
+    try:
+        tags = seasons.load(root)
+    except (RecordError, OSError, ValueError) as exc:
+        problems.append(f"seasons.yml ignored, using defaults ({exc})")
+        tags = seasons.load(None)
+    place_dicts = [
+        {"slug": row[0], "destination": row[1], "frontmatter": json.loads(row[13])}
+        for row in places
+    ]
+    alias_map = {(a[0], a[1]): a[2] for a in aliases}
+    obs_dicts = [
+        {
+            "source": r[0],
+            "sourceRef": r[1],
+            "view": r[2],
+            "seenAt": r[3],
+            "fields": json.loads(r[11]),
+            "availability": json.loads(r[12]) if r[12] is not None else None,
+            "prices": json.loads(r[13]) if r[13] is not None else None,
+        }
+        for r in observations
+    ]
+    return views.build(place_dicts, alias_map, obs_dicts, _destination_boxes(root, problems), tags)
+
+
 def build(root: Path, strict: bool = False) -> BuildResult:
     """Rebuild root/.trips-index.sqlite atomically.
 
@@ -193,6 +253,7 @@ def build(root: Path, strict: bool = False) -> BuildResult:
     problems: list[str] = []
     places, aliases = _place_rows(root, problems)
     observations = _observation_rows(root, problems)
+    derived = _view_rows(root, places, aliases, observations, problems)
     if strict and problems:
         raise RecordError("; ".join(problems))
     target = root / INDEX_NAME
@@ -206,6 +267,10 @@ def build(root: Path, strict: bool = False) -> BuildResult:
             con.executemany(f"INSERT INTO places VALUES ({','.join('?' * 14)})", places)
             con.executemany("INSERT INTO aliases VALUES (?,?,?,?)", aliases)
             con.executemany(f"INSERT INTO observations VALUES ({','.join('?' * 16)})", observations)
+            for table, rows in derived.items():
+                if rows:
+                    marks = ",".join("?" * len(rows[0]))
+                    con.executemany(f"INSERT INTO {table} VALUES ({marks})", rows)  # noqa: S608
             con.commit()
         finally:
             con.close()
@@ -232,7 +297,15 @@ def summary(path: Path) -> dict[str, int]:
     try:
         return {
             t: con.execute(f"SELECT count(*) FROM {t}").fetchone()[0]  # noqa: S608
-            for t in ("places", "aliases", "observations")
+            for t in (
+                "places",
+                "aliases",
+                "observations",
+                "listings",
+                "effective",
+                "conflicts",
+                "prices",
+            )
         }
     finally:
         con.close()

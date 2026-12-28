@@ -41,7 +41,10 @@ linked by the flake). Read `.trips/schemas/README.md` before writing records.
 4. **Log replies** — when the user pastes a reply or quote: extract total
    (with what it includes), `depositDue`, `freeCancelBy`; append a timestamped
    log line. Flag deadlines within 7 days.
-5. **Compare** — table of candidates: total incl. fees, per-person, cancel
+5. **Compare** — start from `trips list` (filters: `--locality`,
+   `--min-bedrooms`, `--week 2027-W07`, `--max-price`, `--sort price`, `--json`)
+   and `trips show <id>` (fields with provenance, conflicts, price curve by
+   season week). Table of candidates: total incl. fees, per-person, cancel
    deadline, walk minutes to lift / navette / bus (`trips walk`, see the
    map from `trips map`), parking, prior score. Recommend one, say why.
 6. **Book** — the user books. Then create the `stays/` record

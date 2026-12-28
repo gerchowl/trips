@@ -56,9 +56,28 @@ Quote:
 | `view` | no | `search` \| `detail` \| `quote`; default `detail` |
 | `fields` | yes | listing facts, normalized by the adapter to place-schema names where they exist (`beds`, `bedrooms`, `maxGuests`, `pets`, `parking`, `geo` or `coordinates`, …) |
 | `availability` | no | object or list, adapter-defined shape |
-| `prices` | no | list or object; always say what `includes` |
+| `prices` | no | list or object; always say what `includes`; entry forms below |
 | `raw_hash` | no | hash of the raw payload, to spot upstream changes |
 | `hash` | computed | `sha256` over the observed content: normalized `fields` + `availability` + `prices` (not `seenAt`, not the raw payload) |
+
+## Price entries
+
+`trips index` normalizes every entry to `{checkin, nights, amount, currency,
+basis, includes, kind}` and tags it with the ISO week of `checkin` and its
+season tag from `seasons.yml` (Easter: Easter Sunday's ISO week and the next).
+
+| form | meaning |
+|---|---|
+| `{period: [checkin, checkout], amount, currency, basis, includes}` | a quote (or a period price from a search) |
+| `{kind: week, checkin, amount}` | season curve: one week from `checkin`; nights = the curve note's `weekNights`, else 7 |
+| `{kind: cheapest, checkin, nights, amount}` | cheapest stay starting `checkin` |
+| `{kind: curve-note, currency, basis, includes, weekNights}` | defaults for the curve entries of the same observation; not a price |
+| `{kind: lowest, amount, currency, basis}` | an undated "from" price |
+
+Entries without a numeric `amount` or with an invalid date are skipped.
+A season curve is one snapshot per lookup: `trips show` treats the newest
+detail lookup as current (a week missing from it is no longer offered) and
+shows the change against the lookup before.
 
 ## Rules
 
@@ -72,6 +91,15 @@ Quote:
   and ignored; it never blocks appends. `--strict` makes it fatal.
 - Dedup takes a listing's identity (name, coordinates, counts) from its latest
   `detail`, else its latest `search` observation, never from a `quote`.
+
+Derived views (`trips index`, never edited by hand): a **listing** is the
+current state of one `(source, sourceRef)` — per field the newest value of the
+best view (detail > search > quote). An **effective** record is what
+`trips show` / `trips list` display: per place, the place file's own facts win,
+then the best and newest value across its aliased listings; a listing without a
+place is an implicit record with id `source:sourceRef`. Machine values that
+disagree are kept in `conflicts` (names, urls, addresses, `extra.*` and geo
+within 50 m are not counted).
 
 Linking: once a listing is confirmed to be a known place, add
 `{source, ref: sourceRef}` to that place's `aliases`. `trips dedup` proposes
