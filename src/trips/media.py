@@ -704,6 +704,21 @@ def _sha256_hex(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def _prior_entry(
+    target: Target,
+    opts: PullOptions,
+    latest: dict[tuple, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """The newest manifest entry for this target, under the current format label
+    (or the passthrough alias). `None` if we've never pulled it in this shape."""
+    fmt = opts.format if _format_for_target(target, opts) != "passthrough" else "passthrough"
+    base = (target.source, target.source_ref, target.image_id, target.size)
+    entry = latest.get((*base, fmt))
+    if entry is None:
+        entry = latest.get((*base, opts.format))
+    return entry
+
+
 def _should_skip(
     target: Target,
     opts: PullOptions,
@@ -717,15 +732,17 @@ def _should_skip(
     A rotated CDN URL (same `id`, new URL) is NOT skipped: we fetch and let
     the sha256 comparison decide whether the bytes actually changed. That's
     what makes `status: replaced` meaningful.
+
+    `--revalidate` asks the server (If-None-Match / If-Modified-Since) even
+    when the file is already present, so a target with a prior entry is
+    pending — not skipped — in that mode.
     """
-    fmt = opts.format if _format_for_target(target, opts) != "passthrough" else "passthrough"
-    base = (target.source, target.source_ref, target.image_id, target.size)
-    entry = latest.get((*base, fmt))
-    if entry is None:
-        entry = latest.get((*base, opts.format))
+    entry = _prior_entry(target, opts, latest)
     if entry is None:
         return False
     if entry.get("url") != target.url:
+        return False
+    if opts.revalidate:
         return False
     filename = f"{entry['id']}-{entry['size']}.{_ext_from(entry)}"
     rel = Path(entry["source"]) / entry["sourceRef"] / filename
@@ -818,7 +835,8 @@ def pull(
     _ensure_gitignore(media_root)
     _assert_gitignored(root, media_root)
 
-    latest = _latest_by_key(read_manifest(media_root))
+    manifest_entries = read_manifest(media_root)
+    latest = _latest_by_key(manifest_entries)
     pending: list[Target] = []
     for t in targets:
         if _should_skip(t, opts, latest, media_root):
@@ -830,12 +848,57 @@ def pull(
         pending = pending[: opts.max_files]
 
     if opts.dry_run:
-        total, sampled, avg = estimate_bytes(pending, transport, spacer)
-        log(
-            f"dry-run: {len(targets)} target(s), {len(pending)} to fetch after skipping "
-            f"{stats.skipped}; sampled {sampled} HEAD, avg {avg:,} B → est. "
-            f"~{total:,} B ({_human_bytes(total)}) before re-encoding"
+        # A pending target with a prior manifest entry (and the file still on
+        # disk) is a revalidate — when --revalidate is on, _should_skip kept
+        # it pending so we'd send an If-None-Match. Everything else is a
+        # plain fetch (new target, or URL rotation that needs re-download).
+        to_revalidate = 0
+        for t in pending:
+            entry = _prior_entry(t, opts, latest)
+            if entry is None or entry.get("url") != t.url:
+                continue
+            filename = f"{entry['id']}-{entry['size']}.{_ext_from(entry)}"
+            rel = Path(entry["source"]) / entry["sourceRef"] / filename
+            if (media_root / rel).exists():
+                to_revalidate += 1
+        to_fetch = len(pending) - to_revalidate
+
+        total_in, sampled, avg = estimate_bytes(pending, transport, spacer)
+        ratio, ratio_n = _measured_compression_ratio(manifest_entries, opts.format)
+        projected_out = int(total_in * ratio)
+        duration, hosts, workers = _estimate_duration(
+            pending, opts.per_host_seconds, opts.concurrency
         )
+
+        plan_note = (
+            f"dry-run: {len(targets)} target(s) at size={opts.size} format={opts.format}; "
+            f"fetch {to_fetch}, skip {stats.skipped}, revalidate {to_revalidate}"
+        )
+        if pending:
+            ratio_src = (
+                f"measured ratio {ratio:.2f} from {ratio_n} cached"
+                if ratio_n > 0
+                else f"default ratio {ratio:.2f} (no cached {opts.format} yet)"
+            )
+            est_note = (
+                f"  download: ~{_human_bytes(total_in)} original "
+                f"(sampled {sampled} HEAD, avg {_human_bytes(avg)}/image)\n"
+                f"  on-disk:  ~{_human_bytes(projected_out)} after --format {opts.format} "
+                f"({ratio_src})\n"
+                f"  pacing:   {hosts} host(s) × {opts.per_host_seconds:g}s/req, "
+                f"concurrency {workers} → ~{_human_duration(duration)}"
+            )
+            threshold = opts.yes_threshold_bytes
+            if total_in > threshold and not opts.yes:
+                yes_note = (
+                    f"  --yes:    required "
+                    f"({_human_bytes(total_in)} > {_human_bytes(threshold)} threshold)"
+                )
+            else:
+                yes_note = f"  --yes:    not required (under {_human_bytes(threshold)} threshold)"
+            log(plan_note + "\n" + est_note + "\n" + yes_note)
+        else:
+            log(plan_note + "\n  nothing to do")
         return stats
 
     if not opts.yes and pending:
@@ -1025,6 +1088,74 @@ def _human_bytes(n: int) -> str:
             return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
         n /= 1024  # type: ignore[assignment]
     return f"{n:.1f} PB"
+
+
+def _human_duration(seconds: float) -> str:
+    """Terse duration: 3s, 42s, 5m12s, 1h07m, 2d03h."""
+    s = max(0, int(round(seconds)))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    if s < 86400:
+        return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+    return f"{s // 86400}d{(s % 86400) // 3600:02d}h"
+
+
+# On-disk / original byte ratio when the manifest has no pulled-and-encoded
+# evidence yet. Documented defaults from upstream encoder benchmarks for
+# mid-quality photo content; passthrough is 1:1 by definition.
+DEFAULT_COMPRESSION_RATIOS = {
+    "webp": 0.30,
+    "avif": 0.22,
+    "jpeg": 0.40,
+    "passthrough": 1.00,
+}
+
+
+def _measured_compression_ratio(entries: list[dict[str, Any]], format: str) -> tuple[float, int]:
+    """Mean `outputBytes / bytes` across prior entries for `format`.
+
+    Returns (ratio, sample_count). Falls back to a documented default
+    when nothing in the manifest matches (sample_count == 0).
+    """
+    samples: list[float] = []
+    for e in entries:
+        if (e.get("format") or "") != format:
+            continue
+        b_in = int(e.get("bytes") or 0)
+        b_out = int(e.get("outputBytes") or 0)
+        if b_in <= 0 or b_out <= 0:
+            continue
+        samples.append(b_out / b_in)
+    if samples:
+        return (sum(samples) / len(samples), len(samples))
+    return (DEFAULT_COMPRESSION_RATIOS.get(format, 1.0), 0)
+
+
+def _estimate_duration(
+    pending: list[Target], per_host_seconds: float, concurrency: int
+) -> tuple[float, int, int]:
+    """Estimated wall-clock, from the per-host spacer and concurrency.
+
+    Returns `(seconds, hosts_total, workers_used)`. Each host is serial (the
+    spacer enforces one request at a time per host); up to `concurrency`
+    hosts run in parallel. We take the greater of the max per-host serial
+    time and the fair-share average across workers, as a reasonable floor.
+    """
+    if not pending:
+        return (0.0, 0, 0)
+    by_host: dict[str, int] = defaultdict(int)
+    for t in pending:
+        by_host[t.host] += 1
+    hosts_total = len(by_host)
+    workers = max(1, min(concurrency, hosts_total))
+    per_host_serial = [n * per_host_seconds for n in by_host.values()]
+    total_serial = sum(per_host_serial)
+    # A host cannot finish faster than its own serial time; fair-share across
+    # workers is the other floor.
+    duration = max(max(per_host_serial), total_serial / workers)
+    return (duration, hosts_total, workers)
 
 
 # ---------------------------------------------------------------- status
@@ -1261,7 +1392,15 @@ def register(sub) -> None:
         default=DEFAULT_PER_HOST_SECONDS,
         help="minimum spacing between requests to one host",
     )
-    pull_p.add_argument("--dry-run", action="store_true", help="plan + HEAD estimate, no fetches")
+    pull_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "plan: fetch/skip/revalidate counts, HEAD-sampled original-byte estimate, "
+            "projected on-disk bytes for --format, estimated duration, --yes status; "
+            "no bodies downloaded"
+        ),
+    )
     _mb = DEFAULT_YES_THRESHOLD_BYTES // (1024 * 1024)
     pull_p.add_argument(
         "--yes",
