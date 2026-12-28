@@ -183,7 +183,7 @@ DEVKIT_FEATURES_DISABLED=sync-issues,skills,worktree
 # existing one is left untouched — the scaffold never deletes a license.
 # Realized at scaffold time (a copy-exclude plus a render); written back only
 # for a non-default value (#1651).
-DEVKIT_LICENSE=
+DEVKIT_LICENSE=none
 
 # Refs-line enforcement policy for the commit-message gate, driving the
 # validate-commit-msg pre-commit hook — scaffolded AND flake-generated (read by
