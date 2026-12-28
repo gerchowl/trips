@@ -26,7 +26,9 @@ linked by the flake). Read `.trips/schemas/README.md` before writing records.
 
 1. **Plan** — create `destinations/<d>/trips/<YYYY>-W<ww>-<purpose>.md` from
    `.trips/schemas/trip.md`. Tag the season from `.trips/seasons.yml`; if the
-   lead time is already short, say so first.
+   lead time is already short, say so first. Set `packing: [...]` (activity +
+   situation lists, see `.trips/packing/README.md`) and run
+   `trips pack <trip.md>`; re-run after changing lists or extras.
 2. **Search** — per source listed in the destination README (local agencies
    first, platforms last). Every hit becomes/updates a `places/<slug>.md`;
    **dedupe first**: match against existing places' `aliases`, address, beds,
@@ -44,7 +46,10 @@ linked by the flake). Read `.trips/schemas/README.md` before writing records.
 6. **Book** — the user books. Then create the `stays/` record
    (`reservationStatus: confirmed`) and the deadline reminders.
 7. **Review** — after checkout, prompt for the review (1–5 per field + prose)
-   and update the place's `lastScore`/`status`.
+   and update the place's `lastScore`/`status`. Ask what was **missed** and
+   what went **unused**; record them in the trip's `## Packing review`, run
+   `trips pack --review <trip.md>`, show the proposed overlay lines, and
+   `--apply` only after the user agrees.
 
 Keep every timestamp: whether inquiry tracking is worth its schema is decided
 from this log after the first real bookings (trips#1).
