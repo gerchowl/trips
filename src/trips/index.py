@@ -197,9 +197,7 @@ def iter_observations(
                 problems.append(f"{rel}:{line_no}: skipped ({exc})")
 
 
-def _observation_rows(
-    root: Path, problems: list[str], *, strict: bool = False
-) -> list[tuple]:
+def _observation_rows(root: Path, problems: list[str], *, strict: bool = False) -> list[tuple]:
     rows = []
     for rel, line_no, obs in iter_observations(root, problems, strict=strict):
         try:

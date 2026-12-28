@@ -60,7 +60,7 @@ Quote:
 | `fields.images` | no | gallery: `[{id, main, aspect, url, sizes: {lg, md, sm}}]` — see "Images" |
 | `raw_hash` | no | hash of the raw payload, to spot upstream changes |
 | `hash` | computed | `sha256` over the observed content: normalized `fields` + `availability` + `prices` (not `seenAt`, not the raw payload). Always computed on the **decoded** shape — never on the compact v2 storage form — so migrating between storage versions never renumbers hashes. |
-| `schemaVersion` | no | storage version. Absent (= v1) is the original verbose shape; `2` marks a v2 line (compact `availability`/`prices`, or a `same_as` stub). Readers accept v1 and v2 forever. |
+| `schemaVersion` | no | storage version. `2` marks a stored line (compact `availability`/`prices`, or a `same_as` stub). Only `trips obs migrate` still reads a schemaVersion-1 line; every other reader refuses it with `observations/<file> is schemaVersion 1 — run \`trips obs migrate <source>\``. |
 
 ## Price entries
 
@@ -280,7 +280,8 @@ input provided one, so upstream-payload drift is still detectable.
   never drops data — unknown keys and non-standard shapes pass through
   verbatim via `{"v": …}`.
 - The stored `hash` is preserved line-for-line; `content_hash` is always
-  computed on the decoded content.
+  computed on the decoded content, so the compact / expanded boundary never
+  renumbers hashes.
 - Pre-write verification: `obs add` and `migrate` both run
   `encode → decode → compare` for every line before writing. On any mismatch
   nothing is written and the offending line is named in the error.

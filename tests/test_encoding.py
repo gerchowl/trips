@@ -63,7 +63,8 @@ def _av_empty_nights_flag() -> dict:
 
 
 def _av_bookable_ends() -> dict:
-    """{bookableEnds, minNights, …} — the oldest form on one listing."""
+    """{bookableEnds, minNights, …} — the oldest form on one listing. Matches
+    the real-data shape: no `nights` key alongside `bookableEnds`."""
     return {
         "from": "2027-01-02",
         "to": "2027-02-01",
@@ -74,7 +75,6 @@ def _av_bookable_ends() -> dict:
                 "dayOffset": 0,
                 "minNights": 5,
                 "bookableEnds": ["2027-01-07", "2027-01-09"],
-                "nights": [],
             },
         ],
     }
@@ -150,7 +150,9 @@ def test_prices_period_quote_preserved():
         }
     ]
     enc = encode_prices(prices, "2027-01-02")
-    assert enc["quotes"] == prices
+    # Period quotes don't fit the compact form — they stay verbatim in `rows`
+    # as `["v", {...}]` passthrough entries, order preserved.
+    assert enc["rows"] == [["v", prices[0]]]
     assert decode_prices(enc) == prices
 
 
@@ -373,8 +375,9 @@ def test_migrate_bytes_is_lossless_for_all_three_shapes(tmp_path: Path):
     ]
     data = "\n".join(canonical_json(o) for o in v1).encode("utf-8") + b"\n"
     assert verify_round_trip(data) == []
-    out, problems = migrate_bytes(data, "s")
+    out, problems, any_v1 = migrate_bytes(data, "s")
     assert problems == []
+    assert any_v1 is True
     # Every stored hash is preserved.
     v2 = [json.loads(line) for line in out.decode("utf-8").splitlines() if line.strip()]
     assert [o["hash"] for o in v2] == [o["hash"] for o in v1]
@@ -387,9 +390,11 @@ def test_migrate_bytes_is_idempotent(tmp_path: Path):
         for i in range(1, 4)
     ]
     data = "\n".join(canonical_json(o) for o in v1).encode("utf-8") + b"\n"
-    out1, _ = migrate_bytes(data, "s")
-    out2, _ = migrate_bytes(out1, "s")
+    out1, _, _ = migrate_bytes(data, "s")
+    out2, _, any_v1_second = migrate_bytes(out1, "s")
     assert out1 == out2
+    # The second migration is a no-op on an all-v2 file.
+    assert any_v1_second is False
 
 
 def test_migrate_file_atomic_and_keeps_backup_outside_repo(tmp_path: Path):
@@ -400,12 +405,50 @@ def test_migrate_file_atomic_and_keeps_backup_outside_repo(tmp_path: Path):
     backup = tmp_path / "scratch"
     result = migrate_file(log, check=False, backup_dir=backup)
     assert result["migrated"] is True
-    assert (backup / "s.jsonl.v1.bak").read_bytes() == before
+    # Backup is timestamped: <name>.<UTC>.v1.bak, never overwritten.
+    backups = sorted(backup.glob("s.jsonl.*.v1.bak"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == before
     # No stray .tmp left behind.
     assert not list(log.parent.glob("*.tmp"))
     # File is now v2.
     v2 = json.loads(log.read_text(encoding="utf-8"))
     assert v2.get("schemaVersion") == SCHEMA_VERSION
+
+
+def test_migrate_on_all_v2_file_is_noop_and_writes_no_backup(tmp_path: Path):
+    log = tmp_path / "observations" / "s.jsonl"
+    v1 = [_normalised_v1(_obs_detail("L1"))]
+    _write_v1_log(log, v1)
+    backup = tmp_path / "scratch"
+    migrate_file(log, check=False, backup_dir=backup)  # first migration
+    first_backups = list(backup.glob("s.jsonl.*.v1.bak"))
+    assert len(first_backups) == 1
+    before = log.read_bytes()
+    result = migrate_file(log, check=False, backup_dir=backup)
+    assert result["migrated"] is False
+    assert result.get("backup_path") is None
+    assert log.read_bytes() == before
+    assert list(backup.glob("s.jsonl.*.v1.bak")) == first_backups
+
+
+def test_migrate_twice_on_v1_writes_two_timestamped_backups(tmp_path: Path, monkeypatch):
+    import trips.observations as obs_mod
+
+    log = tmp_path / "observations" / "s.jsonl"
+    v1 = [_normalised_v1(_obs_detail("L1"))]
+    _write_v1_log(log, v1)
+    backup = tmp_path / "scratch"
+    stamps = iter(["20260101T000000Z", "20270202T000000Z"])
+    monkeypatch.setattr(obs_mod, "_utc_stamp", lambda: next(stamps))
+    migrate_file(log, check=False, backup_dir=backup)
+    _write_v1_log(log, v1)
+    migrate_file(log, check=False, backup_dir=backup)
+    names = sorted(p.name for p in backup.glob("s.jsonl.*.v1.bak"))
+    assert names == [
+        "s.jsonl.20260101T000000Z.v1.bak",
+        "s.jsonl.20270202T000000Z.v1.bak",
+    ]
 
 
 def test_migrate_check_writes_nothing(tmp_path: Path):
@@ -449,6 +492,285 @@ def test_obs_add_refuses_pre_migration_log(tmp_path: Path):
 
 
 # -------------------------------------------------------------- strict index
+
+
+# ------------------------------------------------- falsifier cases (issue #21)
+#
+# Every one of these inputs is schema-legal. The encoder must not drop any of
+# them, and decode(encode(x)) must equal x as canonical JSON with list ORDER
+# preserved.
+
+
+def _ok(obs: dict) -> None:
+    """Validate -> encode -> decode -> canonical-JSON equal (list order preserved)."""
+    v = observations.validate(obs, obs["source"])
+    enc = encode_obs(v)
+    dec = decode_obs(enc)
+    v2 = dict(v)
+    v2.pop("schemaVersion", None)
+    d2 = dict(dec)
+    d2.pop("schemaVersion", None)
+    assert canonical_json(v2) == canonical_json(d2)
+
+
+def test_falsifier_per_row_currency_on_week_passthrough():
+    prices = [{"kind": "week", "checkin": "2027-01-02", "amount": 100, "currency": "EUR"}]
+    _ok({**_obs_detail(), "prices": prices})
+
+
+def test_falsifier_week_with_includes_passthrough():
+    obs = {
+        **_obs_detail(),
+        "prices": [
+            {
+                "kind": "week",
+                "checkin": "2027-01-02",
+                "amount": 100,
+                "includes": ["rent", "cleaning"],
+            }
+        ],
+    }
+    _ok(obs)
+
+
+def test_falsifier_duplicate_checkin_preserved():
+    obs = {
+        **_obs_detail(),
+        "prices": [
+            {"kind": "week", "checkin": "2027-01-02", "amount": 100},
+            {"kind": "week", "checkin": "2027-01-02", "amount": 150},  # duplicate checkin
+        ],
+    }
+    _ok(obs)
+
+
+def test_falsifier_second_lowest_preserved():
+    obs = {
+        **_obs_detail(),
+        "prices": [
+            {"kind": "lowest", "amount": 100, "currency": "CHF"},
+            {"kind": "lowest", "amount": 200, "currency": "CHF"},  # second lowest
+        ],
+    }
+    _ok(obs)
+
+
+def test_falsifier_unknown_price_kind_preserved():
+    obs = {
+        **_obs_detail(),
+        "prices": [{"kind": "mystery", "foo": 1, "bar": "two"}],
+    }
+    _ok(obs)
+
+
+def test_falsifier_list_shaped_availability_passthrough():
+    obs = {
+        **_obs_detail(),
+        "availability": [{"night": "2027-01-02", "status": "free"}],
+    }
+    _ok(obs)
+
+
+def test_falsifier_weekly_granularity_passthrough():
+    av = {"from": "2027-01-02", "to": "2027-04-01", "granularity": "week", "blocked": []}
+    obs = {**_obs_detail(), "availability": av}
+    _ok(obs)
+
+
+def test_falsifier_nights_sixty_three_passthrough():
+    av = {
+        "from": "2027-01-02",
+        "to": "2027-04-01",
+        "blocked": [],
+        "starts": [{"date": "2027-01-02", "dayOffset": 0, "nights": [5, 63]}],
+    }
+    obs = {**_obs_detail(), "availability": av}
+    _ok(obs)
+
+
+def test_falsifier_unknown_start_key_passthrough():
+    av = {
+        "from": "2027-01-02",
+        "to": "2027-04-01",
+        "blocked": [],
+        "starts": [{"date": "2027-01-02", "dayOffset": 0, "nights": [5], "extra": "x"}],
+    }
+    obs = {**_obs_detail(), "availability": av}
+    _ok(obs)
+
+
+def test_falsifier_unknown_top_level_availability_key_preserved():
+    av = {
+        "from": "2027-01-02",
+        "to": "2027-04-01",
+        "blocked": [],
+        "starts": [],
+        "note": "scraped 2026-12",
+    }
+    obs = {**_obs_detail(), "availability": av}
+    _ok(obs)
+
+
+def test_falsifier_unsorted_blocked_preserved():
+    av = {
+        "from": "2027-01-02",
+        "to": "2027-04-01",
+        "blocked": ["2027-02-15", "2027-02-10"],  # not sorted
+        "starts": [],
+    }
+    obs = {**_obs_detail(), "availability": av}
+    _ok(obs)
+
+
+def test_falsifier_duplicate_blocked_preserved():
+    av = {
+        "from": "2027-01-02",
+        "to": "2027-04-01",
+        "blocked": ["2027-02-10", "2027-02-10"],  # duplicate
+        "starts": [],
+    }
+    obs = {**_obs_detail(), "availability": av}
+    _ok(obs)
+
+
+def test_falsifier_order_only_change_still_lossless():
+    """An order-only change in blocked/nights must still round-trip exactly —
+    not via list sorting, which would mask a buggy encoder."""
+    av = {
+        "from": "2027-01-02",
+        "to": "2027-04-01",
+        "blocked": ["2027-02-15", "2027-02-10"],
+        "starts": [{"date": "2027-01-02", "dayOffset": 0, "nights": [7, 5]}],
+    }
+    obs = {**_obs_detail(), "availability": av}
+    _ok(obs)
+
+
+def test_mutation_order_mutant_is_caught_by_migrate_check(tmp_path: Path, monkeypatch):
+    """If a mutant encoder reorders `blocked`, migrate_bytes must fail — the
+    round-trip comparison is on canonical JSON with list order preserved."""
+    import trips.encoding as enc_mod
+
+    original = enc_mod.encode_availability
+
+    def mutant(av: dict, base=None):
+        out = original(av, base)
+        # Regression: re-sort `starts` by day offset (losing input order).
+        if isinstance(out, dict) and isinstance(out.get("starts"), list):
+            out["starts"] = sorted(
+                out["starts"],
+                key=lambda r: r[0] if isinstance(r, list) else 0,
+            )
+        return out
+
+    log = tmp_path / "observations" / "s.jsonl"
+    v1 = [
+        _normalised_v1(
+            {
+                **_obs_detail("L1"),
+                "availability": {
+                    "from": "2027-01-02",
+                    "to": "2027-04-01",
+                    "blocked": [],
+                    # Out-of-order starts — correct encoder preserves order;
+                    # the mutant sorts and breaks the round-trip.
+                    "starts": [
+                        {"date": "2027-01-10", "dayOffset": 8, "nights": [5]},
+                        {"date": "2027-01-02", "dayOffset": 0, "nights": [7]},
+                    ],
+                },
+            }
+        )
+    ]
+    _write_v1_log(log, v1)
+    monkeypatch.setattr(enc_mod, "encode_availability", mutant)
+    # Also patch inside observations module to make sure migrate sees the mutant.
+    import trips.observations as obs_mod
+
+    monkeypatch.setattr(obs_mod, "encode_obs", enc_mod.encode_obs)
+    with pytest.raises(observations.MigrateMismatch):
+        observations.migrate_file(log, check=True, backup_dir=tmp_path / "scratch")
+
+
+def test_concurrent_obs_add_blocks_while_migrate_holds_lock(tmp_path: Path):
+    """migrate_file holds the sidecar lock from read to rename; a concurrent
+    obs.add on the same file waits for migrate to finish."""
+    import threading
+    import time
+
+    log = tmp_path / "observations" / "s.jsonl"
+    v1 = [_normalised_v1(_obs_detail(f"L{i}", f"2027-01-0{i}T10:00:00+01:00")) for i in range(1, 4)]
+    _write_v1_log(log, v1)
+    order: list[str] = []
+
+    def _migrate():
+        # Simulate work holding the lock by patching _utc_stamp to sleep.
+        import trips.observations as obs_mod
+
+        real_stamp = obs_mod._utc_stamp
+
+        def slow_stamp():
+            time.sleep(0.4)
+            order.append("migrate_wrote_backup")
+            return real_stamp()
+
+        obs_mod._utc_stamp = slow_stamp
+        try:
+            observations.migrate_file(log, check=False, backup_dir=tmp_path / "scratch")
+            order.append("migrate_done")
+        finally:
+            obs_mod._utc_stamp = real_stamp
+
+    t = threading.Thread(target=_migrate)
+    t.start()
+    time.sleep(0.1)  # give migrate time to grab the lock
+    # obs.add appends a new observation — must wait behind the migration.
+    observations.add(tmp_path, "s", [_obs_detail("L9", "2027-02-01T10:00:00+01:00")])
+    order.append("add_done")
+    t.join()
+    # migrate finished before add returned.
+    assert order.index("migrate_done") < order.index("add_done")
+
+
+def test_stub_keeps_its_own_raw_hash(tmp_path: Path):
+    first = {**_obs_detail("L1"), "raw_hash": "sha256:aaaa"}
+    observations.add(tmp_path, "s", [first])
+    second = {
+        **_obs_detail("L1", "2027-01-09T10:00:00+01:00"),
+        "raw_hash": "sha256:bbbb",
+    }
+    observations.add(tmp_path, "s", [second])
+    raw_lines = log_path(tmp_path, "s").read_text(encoding="utf-8").splitlines()
+    stub = json.loads(raw_lines[1])
+    assert stub.get("raw_hash") == "sha256:bbbb"
+
+
+def test_migrate_refuses_truncated_tail_without_flag(tmp_path: Path):
+    log = tmp_path / "observations" / "s.jsonl"
+    v1 = [_normalised_v1(_obs_detail("L1"))]
+    _write_v1_log(log, v1)
+    # Append a half-written line.
+    with log.open("ab") as fh:
+        fh.write(b'{"source":"s","source')  # truncated mid-key
+    with pytest.raises(observations.TruncatedTail):
+        observations.migrate_file(log, check=True, backup_dir=tmp_path / "scratch")
+
+
+def test_migrate_drop_truncated_tail(tmp_path: Path):
+    log = tmp_path / "observations" / "s.jsonl"
+    v1 = [_normalised_v1(_obs_detail("L1"))]
+    _write_v1_log(log, v1)
+    with log.open("ab") as fh:
+        fh.write(b'{"source":"s","source')  # truncated mid-key
+    result = observations.migrate_file(
+        log,
+        check=False,
+        backup_dir=tmp_path / "scratch",
+        drop_truncated_tail=True,
+    )
+    assert result["migrated"] is True
+    # Problem note should mention the dropped tail.
+    assert any("truncated tail" in p for p in result["problems"])
 
 
 def test_strict_index_fails_on_dangling_stub(tmp_path: Path):

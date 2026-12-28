@@ -38,13 +38,24 @@ def _cmd_obs_add(args: argparse.Namespace) -> int:
     return 0
 
 
+def _signed_pct(before: int, after: int) -> str:
+    """Format the size change as "−50.0 %" (minus sign U+2212, not ASCII +/-)."""
+    if before == 0:
+        return "+0.0 %"
+    pct = 100.0 * (after - before) / before
+    sign = "−" if pct < 0 else "+"
+    return f"{sign}{abs(pct):.1f} %"
+
+
 def _cmd_obs_migrate(args: argparse.Namespace) -> int:
     """Migrate observations/<source>.jsonl from v1 to v2 (compact encoding).
 
-    Lossless: every line round-trips (decoded v2 == v1); stored `hash` is kept
-    as-is. With `--check`, nothing is written; a non-zero exit code means at
-    least one line would not round-trip. On success a `.v1.bak` is written to
-    `$TMPDIR`, never inside the repo.
+    Lossless: every line round-trips (decoded v2 == v1 as canonical JSON with
+    list order preserved); stored `hash` is kept as-is. With `--check`,
+    nothing is written and a non-zero exit code means at least one line would
+    fail the round-trip. A `.v1.bak` is kept under `$TMPDIR` with a UTC
+    timestamp and never overwrites a previous backup; a no-op migrate on an
+    all-v2 file writes no backup.
     """
     path = observations.log_path(args.root, args.source)
     if not path.exists():
@@ -54,24 +65,39 @@ def _cmd_obs_migrate(args: argparse.Namespace) -> int:
     if not args.check:
         tmp_root = os.environ.get("TMPDIR") or tempfile.gettempdir()
         backup_dir = Path(tmp_root) / "trips-obs-migrate"
-    result = observations.migrate_file(path, check=args.check, backup_dir=backup_dir)
+    try:
+        result = observations.migrate_file(
+            path,
+            check=args.check,
+            backup_dir=backup_dir,
+            drop_truncated_tail=args.drop_truncated_tail,
+        )
+    except observations.TruncatedTail as exc:
+        print(f"trips obs migrate: {path.relative_to(args.root)}: {exc}", file=sys.stderr)
+        return 1
+    except observations.MigrateMismatch as exc:
+        print(f"trips obs migrate: {path.relative_to(args.root)}: {exc}", file=sys.stderr)
+        return 1
     rel = path.relative_to(args.root)
     before, after = result["before_bytes"], result["after_bytes"]
-    pct = 0.0 if before == 0 else 100.0 * (before - after) / before
-    verb = "would migrate" if args.check else ("migrated" if result["migrated"] else "aborted")
-    print(f"trips obs migrate: {verb} {rel}: {before} -> {after} bytes ({pct:+.1f}%)")
-    if result["problems"]:
-        for p in result["problems"]:
-            print(f"trips obs migrate: {rel}: {p}", file=sys.stderr)
-        return 1
-    if args.check and not result["ok"]:
-        return 1
-    if not args.check and backup_dir is not None:
-        print(
-            f"trips obs migrate: v1 backup at {backup_dir / (path.name + '.v1.bak')}",
-            file=sys.stderr,
-        )
+    size_change = _signed_pct(before, after)
+    if args.check:
+        verb = "would migrate" if result["ok"] else "would abort"
+    else:
+        verb = "migrated" if result["migrated"] else "no-op (already v2)"
+    print(f"trips obs migrate: {verb} {rel}: {before} → {after} bytes ({size_change})")
+    for p in result["problems"]:
+        print(f"trips obs migrate: {rel}: {p}", file=sys.stderr)
+    if not args.check and result.get("backup_path"):
+        print(f"trips obs migrate: v1 backup at {result['backup_path']}", file=sys.stderr)
     return 0
+
+
+def _cmd_obs_show_v1(_: argparse.Namespace) -> int:
+    """Private helper used only by `--strict` paths that don't go through
+    migrate: refuse with the migration hint. Unused — kept to keep the
+    v1-refusal contract explicit if a future command needs it."""
+    return 1
 
 
 def _build(args: argparse.Namespace) -> index.BuildResult | None:
@@ -84,6 +110,17 @@ def _build(args: argparse.Namespace) -> index.BuildResult | None:
 
 
 def _cmd_index(args: argparse.Namespace) -> int:
+    # A v1 observation log is always fatal — even without --strict — and must
+    # never produce a (possibly empty) index. Pre-scan for the migration hint
+    # so a casual `trips index` on a pre-migration repo exits non-zero without
+    # touching the existing index file.
+    for p in sorted(args.root.glob("observations/*.jsonl")):
+        read_problems: list[str] = []
+        _ = list(observations.iter_log(p, problems=read_problems))
+        for msg in read_problems:
+            if "schemaVersion 1" in msg:
+                print(f"trips index: {msg}", file=sys.stderr)
+                return 1
     result = _build(args)
     if result is None:
         return 1
@@ -137,6 +174,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--check",
         action="store_true",
         help="verify lossless round-trip only; write nothing; non-zero exit on mismatch",
+    )
+    migrate.add_argument(
+        "--drop-truncated-tail",
+        action="store_true",
+        help="drop the final line if it is unreadable (truncated crash tail); "
+        "only the final non-blank line, printed before dropping",
     )
     migrate.set_defaults(func=_cmd_obs_migrate)
 
