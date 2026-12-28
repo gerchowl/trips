@@ -17,7 +17,6 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import seasons
 from .cli_views import WEEK_KINDS, Walks, current_prices
 from .records import RecordError, read_frontmatter
 
@@ -65,7 +64,13 @@ MIN_NAME_WIDTH = 8
 DEFAULT_NAME_WIDTH = 20
 LABEL_GUESTS_WIDTH = 3  # "10p" fits
 LABEL_LOC_WIDTH = 2
-PRICE_TRAILING_WIDTH = 7
+# Trailing column, auto-expanded to the widest actual price cell per build:
+# "1'104/7n" is 8, add "*" for longer-than-requested, add " CHF,bare-rent" when rows mix.
+PRICE_MIN_WIDTH = 8
+# Terminal defaults when stdout isn't a TTY (agents paste output into chat
+# where no COLUMNS is reported); --width 0 means unlimited.
+NON_TTY_DEFAULT_WIDTH = 160
+UNLIMITED_WIDTH = 1_000_000
 
 
 @dataclass
@@ -78,8 +83,11 @@ class Record:
     nights: dict[
         str, dict[str, Any]
     ]  # ISO night -> {status, arrival, seenAt, windowFrom, windowTo}
-    price: dict[str, Any] | None  # chosen price row with amount/currency/basis/checkin/kind
-    seen_latest: str | None  # the record's latest availability seenAt
+    price: (
+        dict[str, Any] | None
+    )  # chosen price row (amount, currency, basis, checkin, nights, kind)
+    price_longer: bool = False  # the chosen stay is longer than the requested --free range
+    seen_latest: str | None = None  # the record's latest availability seenAt
 
 
 @dataclass
@@ -89,10 +97,15 @@ class Matrix:
     groups: list[tuple[str, list[Record]]] = field(default_factory=list)
     requested_free: set[str] = field(default_factory=set)
     arrivals_on: bool = False
-    legend_seen_at: str | None = None
+    seen_oldest: str | None = None
+    seen_newest: str | None = None
     price_basis_header: str = ""
+    # When True, cells carry the currency/basis suffix (rows mix); otherwise
+    # the header line carries one label and cells show only amount/Nn[*].
+    prices_mix_label: bool = False
     name_width: int = DEFAULT_NAME_WIDTH
-    terminal_width: int = 80
+    price_width: int = PRICE_MIN_WIDTH
+    terminal_width: int = NON_TTY_DEFAULT_WIDTH
 
 
 # ---------------------------------------------------------------- data
@@ -183,36 +196,81 @@ def _first_saturday(nights: list[date]) -> date | None:
     return None
 
 
-def _price_for_saturday(prices: list[dict[str, Any]], sat: date, currency: str) -> dict | None:
-    iso = seasons.iso_week(sat)
-    hits = [
-        p
-        for p in prices
-        if p["kind"] in WEEK_KINDS
-        and p["nights"] == 7
-        and p["isoWeek"] == iso
-        and p["checkin"] == sat.isoformat()
-        and p.get("amount") is not None
-        and (currency is None or p["currency"] == currency)
-    ]
-    hits.sort(key=lambda p: p["amount"])
-    return hits[0] if hits else None
+# Price-row kinds we treat as a bookable stay. `cheapest` carries the cheapest
+# stay starting a given day (any nights); week / quote / period / search-
+# suggestion carry 7-night week prices and quotes. Undated "from" prices
+# (`lowest`) are excluded on purpose — they are listed, not offered.
+STAY_KINDS = (*WEEK_KINDS, "cheapest")
 
 
-def _week_from(prices: list[dict[str, Any]], today: str, currency: str) -> dict | None:
-    best = None
+def _all_free(avail: dict[str, dict[str, Any]], start: date, nights: int) -> bool:
+    """Every night in [start, start+nights) is `free` in `avail`."""
+    for i in range(nights):
+        iso = (start + timedelta(days=i)).isoformat()
+        if avail.get(iso, {}).get("status") != "free":
+            return False
+    return True
+
+
+def _price_covering_free(
+    prices: list[dict[str, Any]],
+    avail: dict[str, dict[str, Any]],
+    free_start: date,
+    free_end: date,
+    currency: str | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Cheapest offered stay whose check-in ≤ free_start, whose check-out ≥
+    free_end, and whose nights are all free in `avail`. Returns (price, longer)
+    where `longer` is True when the chosen stay runs past the requested range."""
+    free_nights = (free_end - free_start).days
+    best: dict[str, Any] | None = None
     for p in prices:
-        if (
-            p["kind"] not in WEEK_KINDS
-            or p["nights"] != 7
-            or (p["checkin"] or "") < today
-            or p.get("amount") is None
-            or (currency is not None and p["currency"] != currency)
-        ):
+        if p.get("amount") is None or p.get("checkin") is None or p.get("nights") is None:
+            continue
+        if p["kind"] not in STAY_KINDS:
+            continue
+        if currency is not None and p.get("currency") != currency:
+            continue
+        try:
+            checkin = date.fromisoformat(p["checkin"])
+        except (TypeError, ValueError):
+            continue
+        checkout = checkin + timedelta(days=p["nights"])
+        if checkin > free_start or checkout < free_end:
+            continue
+        if not _all_free(avail, checkin, p["nights"]):
             continue
         if best is None or p["amount"] < best["amount"]:
             best = p
-    return best
+    if best is None:
+        return None, False
+    longer = best["nights"] > free_nights
+    return best, longer
+
+
+def _price_at_checkin(
+    prices: list[dict[str, Any]],
+    avail: dict[str, dict[str, Any]],
+    checkin: date,
+    nights: int,
+    currency: str | None,
+) -> dict[str, Any] | None:
+    """Cheapest 7-night week-style price with that exact check-in, whose
+    nights are all free in `avail`. Returns None otherwise."""
+    if not _all_free(avail, checkin, nights):
+        return None
+    iso = checkin.isoformat()
+    hits = [
+        p
+        for p in prices
+        if p.get("amount") is not None
+        and p.get("checkin") == iso
+        and p.get("nights") == nights
+        and p["kind"] in WEEK_KINDS
+        and (currency is None or p.get("currency") == currency)
+    ]
+    hits.sort(key=lambda p: p["amount"])
+    return hits[0] if hits else None
 
 
 def build_matrix(
@@ -237,10 +295,26 @@ def build_matrix(
     nights = [args.from_ + timedelta(days=i) for i in range((args.to - args.from_).days)]
     night_iso = {d.isoformat() for d in nights}
 
+    # Requested-free range. Can extend past --to; we load availability for the
+    # union of the display range and the free range so --free beyond --to still
+    # filters correctly (nights the matrix never shows are still used for the
+    # free-check and for the price-covering stay search).
+    free_start: date | None = None
+    free_end: date | None = None
+    free_iso: set[str] = set()
+    if args.free:
+        free_start, free_end = parse_range(args.free)
+        free_iso = {
+            (free_start + timedelta(days=i)).isoformat()
+            for i in range((free_end - free_start).days)
+        }
+    # Availability query spans display ∪ free range
+    spanned_lo = min(nights[0], free_start) if free_start else nights[0]
+    spanned_hi = max(nights[-1], free_end - timedelta(days=1)) if free_end else nights[-1]
+
     destinations = {r.get("destination") or "" for r in rows}
     codes = locality_codes(root, {d for d in destinations if d})
 
-    # Pull availability rows once for all effectives in range
     ids = [r["id"] for r in rows]
     avail: dict[str, dict[str, dict[str, Any]]] = {i: {} for i in ids}
     if ids and nights:
@@ -250,7 +324,7 @@ def build_matrix(
             f"FROM availability WHERE effective_id IN ({qmarks}) "  # noqa: S608
             "AND night >= ? AND night <= ?"
         )
-        for r in con.execute(q, [*ids, nights[0].isoformat(), nights[-1].isoformat()]):
+        for r in con.execute(q, [*ids, spanned_lo.isoformat(), spanned_hi.isoformat()]):
             avail[r[0]][r[1]] = {
                 "status": r[2],
                 "arrival": bool(r[3]),
@@ -259,28 +333,25 @@ def build_matrix(
                 "windowTo": r[6],
             }
 
-    # Latest availability seenAt per record (for the header line)
+    # Oldest+newest availability seenAt per record (for the header line)
     latest: dict[str, str] = {}
+    oldest: dict[str, str] = {}
     if ids:
         qmarks = ",".join("?" * len(ids))
         q = (
-            "SELECT effective_id, max(seenAt) FROM availability "
+            "SELECT effective_id, min(seenAt), max(seenAt) FROM availability "
             f"WHERE effective_id IN ({qmarks}) GROUP BY effective_id"  # noqa: S608
         )
-        for eid, seen in con.execute(q, ids):
-            latest[eid] = seen
+        for eid, mn, mx in con.execute(q, ids):
+            oldest[eid] = mn
+            latest[eid] = mx
 
-    # Requested-free filter
-    requested_free: set[str] = set()
-    if args.free:
-        start, end = parse_range(args.free)
-        requested_free = {
-            (start + timedelta(days=i)).isoformat() for i in range((end - start).days)
-        }
+    # Requested-free filter: drop records that have any blocked/unknown night in the range.
+    if free_iso:
         rows = [
             r
             for r in rows
-            if all(avail[r["id"]].get(n, {}).get("status") == "free" for n in requested_free)
+            if all(avail[r["id"]].get(n, {}).get("status") == "free" for n in free_iso)
         ]
 
     # Guest min/max (--max-guests only here; --min-guests comes from list filters)
@@ -288,37 +359,34 @@ def build_matrix(
     if max_g is not None:
         rows = [r for r in rows if r.get("maxGuests") is None or r["maxGuests"] <= max_g]
 
-    # Price for trailing column
-    today = date.today().isoformat()
-    sat = _first_saturday(nights) if args.price_checkin is None else args.price_checkin
+    # Price for trailing column: no silent fallback.
+    # With --free A..B: cheapest stay (week / quote / period / cheapest) whose
+    #   checkin ≤ A and checkout ≥ B and whose nights are all free in `avail`.
+    # Without --free: 7-night stay starting --price-checkin (default: first
+    #   Saturday in range) and only if those 7 nights are free; else "–".
     currency = getattr(args, "currency", None)
+    nights_week = 7
+    checkin_default = _first_saturday(nights) if args.price_checkin is None else args.price_checkin
     rec_rows: list[Record] = []
     blocked_counts: dict[str, int] = {}
-    price_basis = ""
     for r in rows:
         prices = current_prices(con, r["id"])
-        price = None
-        if sat is not None:
-            price = _price_for_saturday(prices, sat, currency)
-        if price is None:
-            price = _week_from(prices, today, currency)
-        if price and not price_basis:
-            price_basis = (
-                f"weekSat {sat.isoformat()}"
-                if sat and price.get("checkin") == sat.isoformat()
-                else "weekFrom"
-            )
-            price_basis += f" {price.get('currency') or '?'}"
-            if price.get("basis"):
-                price_basis += f", {price['basis']}"
+        rec_avail = avail[r["id"]]
+        price: dict[str, Any] | None = None
+        longer = False
+        if free_start is not None and free_end is not None:
+            price, longer = _price_covering_free(prices, rec_avail, free_start, free_end, currency)
+        elif checkin_default is not None:
+            price = _price_at_checkin(prices, rec_avail, checkin_default, nights_week, currency)
         rec = Record(
             eid=r["id"],
             name=_short_name(r.get("name") or r["id"]),
             locality=r.get("locality"),
             code=_code_for(r.get("locality"), r.get("destination"), codes),
             guests=r.get("maxGuests"),
-            nights=avail[r["id"]],
+            nights=rec_avail,
             price=price,
+            price_longer=longer,
             seen_latest=latest.get(r["id"]),
         )
         rec_rows.append(rec)
@@ -341,7 +409,6 @@ def build_matrix(
 
     rec_rows.sort(key=_sort_key)
 
-    # Group
     groups: list[tuple[str, list[Record]]] = []
     if args.group_by == "none":
         groups = [("", rec_rows)]
@@ -355,30 +422,51 @@ def build_matrix(
         by_bucket: dict[tuple[int, int], list[Record]] = {b: [] for b in buckets}
         for rec in rec_rows:
             g = rec.guests
-            placed = False
             for b in buckets:
                 if g is not None and b[0] <= g <= b[1]:
                     by_bucket[b].append(rec)
-                    placed = True
                     break
-            if not placed:
-                continue  # records outside buckets dropped (documented)
         groups = [(f"{lo}–{hi} guests", by_bucket[(lo, hi)]) for lo, hi in buckets]
     else:  # defensive
         groups = [("", rec_rows)]
 
-    seen_latest = max(
-        (rec.seen_latest for group in groups for rec in group[1] if rec.seen_latest),
-        default=None,
-    )
+    # Header "as seen" spans oldest..newest across shown rows
+    shown_ids = {rec.eid for _, recs in groups for rec in recs}
+    newest_values = [s for eid, s in latest.items() if eid in shown_ids]
+    oldest_values = [s for eid, s in oldest.items() if eid in shown_ids]
+    seen_newest = max(newest_values) if newest_values else None
+    seen_oldest = min(oldest_values) if oldest_values else None
+
+    # Price header label: use a single header label when every shown row has
+    # the same currency+basis; otherwise leave the header neutral and suffix
+    # each row's cell with its own currency+basis.
+    pairs = {
+        (rec.price["currency"], rec.price.get("basis"))
+        for _, recs in groups
+        for rec in recs
+        if rec.price is not None
+    }
+    prices_mix = len(pairs) > 1
+    if free_start is not None and free_end is not None:
+        rule = f"cheapest stay covering {free_start}..{free_end}"
+    elif checkin_default is not None:
+        rule = f"week from {checkin_default} ({nights_week}n)"
+    else:
+        rule = "no price"
+    if not prices_mix and pairs:
+        cur, basis = next(iter(pairs))
+        rule += f"  [{cur or '?'}, {basis or '?'}]"
+
     mat = Matrix(
         nights=nights,
-        rows=[rec for _, group in groups for rec in group],
+        rows=[rec for _, recs in groups for rec in recs],
         groups=groups,
-        requested_free=requested_free,
+        requested_free=free_iso,
         arrivals_on=bool(getattr(args, "arrivals", False)),
-        legend_seen_at=seen_latest,
-        price_basis_header=price_basis or "no price",
+        seen_oldest=seen_oldest,
+        seen_newest=seen_newest,
+        price_basis_header=rule,
+        prices_mix_label=prices_mix,
     )
     return mat, notes
 
@@ -424,58 +512,87 @@ def _label_fixed(rec: Record, name_width: int) -> str:
     return f"{rec.code:<{LABEL_LOC_WIDTH}} {name:<{name_width}} {guests:>{LABEL_GUESTS_WIDTH}}"
 
 
-def _fit_name_width(mat: Matrix, width: int) -> int:
-    """Width budget for the name column; shrinks first when the terminal is narrow.
+def _price_cell(rec: Record, mix: bool) -> str:
+    """Price cell text: `1'104/7n` (or `1'104/7n*` for longer-than-requested
+    stays). With mixed currencies/bases the suffix is appended."""
+    if not rec.price or rec.price.get("amount") is None:
+        return "–"  # en dash
+    amount = int(round(rec.price["amount"]))
+    body = f"{amount:,}".replace(",", "'")
+    body += f"/{rec.price['nights']}n"
+    if rec.price_longer:
+        body += "*"
+    if mix:
+        cur = rec.price.get("currency") or "?"
+        basis = rec.price.get("basis") or "?"
+        body += f" {cur},{basis}"
+    return body
 
-    Fixed layout per row:
-       <2 code> <1 sp> <name_width> <1 sp> <3 guests> <3 gap> <3n-1 matrix> <3 gap> <price>
+
+def _resolve_width(args) -> int:
+    """`--width 0` → unlimited; otherwise the explicit value, else the
+    terminal size, else 160 when stdout isn't a TTY (agents paste it)."""
+    if args.width is not None:
+        return UNLIMITED_WIDTH if args.width == 0 else args.width
+    if not sys.stdout.isatty():
+        return NON_TTY_DEFAULT_WIDTH
+    cols = shutil.get_terminal_size(fallback=(NON_TTY_DEFAULT_WIDTH, 24)).columns
+    return cols or NON_TTY_DEFAULT_WIDTH
+
+
+def _fit_widths(mat: Matrix, width: int) -> tuple[int, int]:
+    """Width budget: compute (name_width, price_width).
+
+    Layout per row:
+       <2 code> <1 sp> <name_width> <1 sp> <3 guests> <3 gap> <3n-1 matrix>
+       <3 gap> <price_width>
+    The weekday/basis header line adds `price_basis_header` after the matrix;
+    its length is included in the fit so the name column shrinks first when
+    the header wouldn't fit.
     """
     nights = len(mat.nights)
-    fixed = (
-        LABEL_LOC_WIDTH
-        + 1
-        + 1
-        + LABEL_GUESTS_WIDTH
-        + 3
-        + (3 * nights - 1 if nights > 0 else 0)
-        + 3
-        + PRICE_TRAILING_WIDTH
-    )
-    cap = max(
-        (len(rec.name) for rec in mat.rows),
-        default=DEFAULT_NAME_WIDTH,
-    )
-    # Target width: longest actual name, bounded below by the readability
-    # floor and above by the default. Shrink only if the terminal is narrow.
+    matrix_w = 3 * nights - 1 if nights > 0 else 0
+    cells = [_price_cell(rec, mat.prices_mix_label) for group in mat.groups for rec in group[1]]
+    price_natural = max((len(c) for c in cells), default=PRICE_MIN_WIDTH)
+    price_width = max(PRICE_MIN_WIDTH, price_natural)
+    header_tail = len(mat.price_basis_header)  # appended after matrix
+    # Fixed cost excluding the name column
+    fixed = LABEL_LOC_WIDTH + 1 + 1 + LABEL_GUESTS_WIDTH + 3 + matrix_w + 3
+    # Right-of-matrix must also host the longer of (price_width, header_tail)
+    trailing = max(price_width, header_tail)
+    cap = max((len(rec.name) for rec in mat.rows), default=DEFAULT_NAME_WIDTH)
     name_width = min(max(cap, MIN_NAME_WIDTH), DEFAULT_NAME_WIDTH)
-    if fixed + name_width > width:
-        name_width = width - fixed
-    return name_width
+    if fixed + name_width + trailing > width:
+        name_width = width - fixed - trailing
+    return name_width, price_width
 
 
 def render(mat: Matrix, args, out=None) -> None:
     out = out or sys.stdout
-    width = shutil.get_terminal_size(fallback=(100, 24)).columns
-    if args.width:
-        width = args.width
-    name_width = _fit_name_width(mat, width)
+    width = _resolve_width(args)
+    name_width, price_width = _fit_widths(mat, width)
     if name_width < MIN_NAME_WIDTH:
         raise RecordError(
             f"terminal too narrow for {len(mat.nights)} nights at width {width}; "
             "narrow --from..--to or pass --width"
         )
     mat.name_width = name_width
+    mat.price_width = price_width
     mat.terminal_width = width
     color = _use_color(args)
     glyphs = _glyphs(args)
 
-    # Line 1: "availability as seen ..., per listing latest detail lookup"
-    seen = mat.legend_seen_at or "none"
-    print(f"availability as seen {seen}, per listing latest detail lookup", file=out)
+    # Line 1: availability seen range across the shown rows
+    if mat.seen_oldest and mat.seen_newest and mat.seen_oldest != mat.seen_newest:
+        seen_line = f"availability seen {mat.seen_oldest} (oldest) … {mat.seen_newest} (newest)"
+    elif mat.seen_newest:
+        seen_line = f"availability as seen {mat.seen_newest}"
+    else:
+        seen_line = "availability: no data"
+    print(f"{seen_line}, per listing latest detail lookup", file=out)
 
     label_pad = LABEL_LOC_WIDTH + 1 + mat.name_width + 1 + LABEL_GUESTS_WIDTH + 3  # +3 gap
 
-    # Optional month-name banner on multi-month ranges
     months = sorted({(d.year, d.month) for d in mat.nights})
     if len(months) > 1:
         print(" " * label_pad + _month_line(mat), file=out)
@@ -484,7 +601,6 @@ def render(mat: Matrix, args, out=None) -> None:
         tag = f"{MONTH_NAMES[d.month - 1]} {d.year}"
         print(" " * label_pad + tag, file=out)
 
-    # Weekday row + trailing price-basis header
     print(
         " " * label_pad + _join_slots(_weekday_slots(mat, color)) + f"   {mat.price_basis_header}",
         file=out,
@@ -503,20 +619,22 @@ def render(mat: Matrix, args, out=None) -> None:
         for rec in recs:
             label = _label_fixed(rec, mat.name_width)
             body = _join_slots(_body_slots(rec, mat, glyphs, color))
-            price = _price_cell(rec)
-            print(f"{label}   {body}   {price:>{PRICE_TRAILING_WIDTH}}", file=out)
+            price = _price_cell(rec, mat.prices_mix_label)
+            print(f"{label}   {body}   {price:>{mat.price_width}}", file=out)
         if not recs:
             print("(no records)", file=out)
 
-    # Legend
     legend_bits = [
         f"{glyphs['blocked']} blocked",
         f"{glyphs['free']} free",
         f"{glyphs['unknown']} no data",
-        f"{glyphs['mark']} requested free",
     ]
+    if mat.requested_free:
+        legend_bits.append(f"{glyphs['mark']} requested free")
     if mat.arrivals_on:
         legend_bits.append(f"{glyphs['arrival']} arrival allowed")
+    if any(rec.price_longer for rec in mat.rows):
+        legend_bits.append("* stay longer than requested")
     print("\nlegend: " + "  ".join(legend_bits), file=out)
     if args.ascii:
         print("(ASCII mode)", file=out)
@@ -614,13 +732,6 @@ def _body_slots(rec: Record, mat: Matrix, glyphs: dict[str, str], color: bool) -
     return out
 
 
-def _price_cell(rec: Record) -> str:
-    if not rec.price or rec.price.get("amount") is None:
-        return "–"  # en dash
-    amount = rec.price["amount"]
-    return f"{int(round(amount)):,}".replace(",", "'")
-
-
 # ---------------------------------------------------------------- JSON
 
 
@@ -628,8 +739,10 @@ def to_json(mat: Matrix) -> dict[str, Any]:
     return {
         "nights": [d.isoformat() for d in mat.nights],
         "requestedFree": sorted(mat.requested_free),
-        "seenAt": mat.legend_seen_at,
-        "priceBasis": mat.price_basis_header,
+        "seenAtOldest": mat.seen_oldest,
+        "seenAtNewest": mat.seen_newest,
+        "priceRule": mat.price_basis_header,
+        "pricesMixLabel": mat.prices_mix_label,
         "arrivalsOn": mat.arrivals_on,
         "groups": [
             {
@@ -643,6 +756,7 @@ def to_json(mat: Matrix) -> dict[str, Any]:
                         "guests": rec.guests,
                         "seenAt": rec.seen_latest,
                         "price": rec.price,
+                        "priceLonger": rec.price_longer,
                         "nights": [
                             {
                                 "night": d.isoformat(),

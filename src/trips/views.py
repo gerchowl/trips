@@ -157,7 +157,14 @@ class Listing:
     source: str
     ref: str
     by_view: dict[str, dict[str, Cell]] = field(default_factory=dict)
+    # Latest detail availability (what the listings table shows); None until a
+    # detail observation with an `availability` block is seen.
     availability: Cell | None = None
+    # Every detail availability Cell we have observed for this listing, in
+    # seenAt order. availability_rows picks the newest *informative* one
+    # (see `_availability_degenerate`): without this, a later empty refresh
+    # would silently shadow an earlier informative one.
+    availability_history: list[Cell] = field(default_factory=list)
     last_seen: str = ""
 
     def merged(self) -> dict[str, Cell]:
@@ -203,7 +210,9 @@ def fold_listings(observations: list[dict[str, Any]]) -> dict[tuple[str, str], L
                 continue
             cells[name] = Cell(normalize(value), view, seen, *key)
         if view == "detail" and obs.get("availability") is not None:
-            listing.availability = Cell(normalize(obs["availability"]), view, seen, *key)
+            cell = Cell(normalize(obs["availability"]), view, seen, *key)
+            listing.availability = cell
+            listing.availability_history.append(cell)
         listing.last_seen = max(listing.last_seen, seen)
     return listings
 
@@ -479,20 +488,59 @@ def availability_window(availability: Any) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _availability_degenerate(av: Any) -> bool:
+    """A detail lookup is uninformative when it declares a window but lists
+    no blocked nights and no start dates: we skip it when picking the newest,
+    so an earlier informative lookup is not shadowed by an empty refresh."""
+    if not isinstance(av, dict):
+        return True
+    blocked = av.get("blocked")
+    starts = av.get("starts")
+    has_blocked = isinstance(blocked, list) and any(isinstance(b, str) for b in blocked)
+    has_starts = isinstance(starts, list) and bool(starts)
+    return not (has_blocked or has_starts)
+
+
+def _is_arrival(entry: Any) -> bool:
+    """True iff the start entry offers at least one bookable stay from that date.
+
+    New shape: `{date, nights: [...]}` — arrival when `nights` is a non-empty
+    list. Legacy shape (as produced by some adapters): `{date, bookableEnds:
+    [...]}` — arrival when `bookableEnds` is a non-empty list. A bare string
+    (just a date) is NOT an arrival by itself; it has to carry duration or
+    end info."""
+    if not isinstance(entry, dict):
+        return False
+    nights_ = entry.get("nights")
+    if isinstance(nights_, list) and nights_:
+        return True
+    ends = entry.get("bookableEnds")
+    return isinstance(ends, list) and bool(ends)
+
+
 def availability_rows(eid: str, listings: list[Listing]) -> list[tuple]:
     """Night-by-night availability rows from the freshest `detail` observation.
 
     Rule for multi-listing effective records: the single newest `detail`
     lookup that carries an availability block wins; the other listings'
     availabilities are ignored for the matrix (documented in
-    schemas/observation.md). Nights outside the window get no row (the
-    reader shows them as unknown).
+    schemas/observation.md). A "degenerate" lookup (a window with no
+    blocked nights and no start dates) is skipped in favour of an earlier
+    informative one; if every candidate is degenerate, the newest still
+    wins. Nights outside the window get no row (the reader shows them as
+    unknown).
     """
-    picks = [li for li in listings if li.availability is not None]
-    if not picks:
+    # Flatten every detail availability Cell across listings; pick the newest
+    # informative one. If every candidate is degenerate, the newest wins.
+    candidates: list[tuple[Listing, Cell]] = []
+    for li in listings:
+        for cell in li.availability_history or ([li.availability] if li.availability else []):
+            candidates.append((li, cell))
+    if not candidates:
         return []
-    chosen_li = max(picks, key=lambda li: (li.availability.seen_at, li.source, li.ref))
-    cell = chosen_li.availability
+    informative = [(li, c) for li, c in candidates if not _availability_degenerate(c.value)]
+    pool = informative or candidates
+    chosen_li, cell = max(pool, key=lambda t: (t[1].seen_at, t[0].source, t[0].ref))
     av = cell.value if isinstance(cell.value, dict) else {}
     start = _as_date(av.get("from"))
     end = _as_date(av.get("to"))
@@ -506,6 +554,8 @@ def availability_rows(eid: str, listings: list[Listing]) -> list[tuple]:
     starts = av.get("starts")
     if isinstance(starts, list):
         for entry in starts:
+            if not _is_arrival(entry):
+                continue
             day = entry.get("date") if isinstance(entry, dict) else entry
             if isinstance(day, str):
                 arrivals.add(day)
