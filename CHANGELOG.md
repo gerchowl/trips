@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.0.0](https://github.com/gerchowl/trips/compare/v0.3.0...v1.0.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **obs:** storage format v2 — compact encoding + same-as stubs ([#25](https://github.com/gerchowl/trips/issues/25))
+
+### Features
+
+* **media,diff,export:** data layer for a GUI ([#23](https://github.com/gerchowl/trips/issues/23)) ([#26](https://github.com/gerchowl/trips/issues/26)) ([89679c6](https://github.com/gerchowl/trips/commit/89679c6b7d3a57dfc54755fbd43da11b98b1d48a))
+* **obs:** storage format v2 — compact encoding + same-as stubs ([#25](https://github.com/gerchowl/trips/issues/25)) ([18665c5](https://github.com/gerchowl/trips/commit/18665c572bcb89e78a3cefd0380f99bb49a1f9fe)), refs [#21](https://github.com/gerchowl/trips/issues/21)
+* trips calendar — night availability matrix ([#22](https://github.com/gerchowl/trips/issues/22)) ([9a3f1bb](https://github.com/gerchowl/trips/commit/9a3f1bb10b348243c555c0d99ed2175aa39d9cde))
+
+
+### Bug Fixes
+
+* **media:** restore dry-run plan + estimate output ([#28](https://github.com/gerchowl/trips/issues/28)) ([d9d0200](https://github.com/gerchowl/trips/commit/d9d020084d098e9e07e3225c4d525a54aa00e074))
+
 ## [0.3.0](https://github.com/gerchowl/trips/compare/v0.2.0...v0.3.0) (2026-12-28)
 
 
