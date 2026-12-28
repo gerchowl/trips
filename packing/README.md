@@ -19,18 +19,20 @@ Same file name as the generic list it changes:
 ```markdown
 # ski
 + boot heater
-+ spare goggle lens
-- snow chains
+- spare goggle lens
+~ snow chains
 ## Evening
-+ card games
+* card games
 ```
 
 (adds two items, drops snow chains because we take the train, adds card
 games under an `Evening` section)
 
-- `+ item` adds; `- [ ] item` also adds (handy when copying from a generic list).
-- `- item` removes the item from **this** list; matching ignores case and
-  extra whitespace.
+- `~ item` (strike) removes the item from **this** list — also an item the
+  overlay itself adds. Matching ignores case and extra whitespace; a `~` that
+  matches nothing is reported as a warning.
+- Any other list item adds: `+ item`, `- item`, `* item`, `- [ ] item` — so a
+  plain Markdown list, or lines copied from a generic list, just work.
 - An overlay without a generic counterpart is a personal list of its own
   (e.g. `packing/photo.md`), usable by name in trips.
 
@@ -47,10 +49,19 @@ packing: [ski, kids]
 - birthday present
 ```
 
-`trips pack` writes `## Packing` between `<!-- trips:pack:start -->` and
-`<!-- trips:pack:end -->`: base first, then each list in order, then extras;
-duplicates are dropped (first occurrence wins). Re-running keeps ticked
-`- [x]` items ticked and changes nothing else when nothing changed.
+`trips pack` writes the checklist between whole-line
+`<!-- trips:pack:start -->` and `<!-- trips:pack:end -->` markers under
+`## Packing`: base first, then each list in order, then extras; duplicates are
+dropped (first occurrence wins). Re-running keeps ticked `- [x]` items ticked
+and changes nothing when nothing changed.
+
+- Everything outside the markers is left untouched. Edits inside the block are
+  lost (the tool lists dropped lines) — put one-off items in `## Packing extras`.
+- Markers inside fenced code blocks or within a sentence don't count. Anything
+  other than exactly one start line followed by one end line (or none) is an
+  error, and the file is not written.
+- An existing, empty `## Packing` heading gets the block; one with content but
+  no markers is an error. CRLF line endings are kept.
 
 ## Learning from trips
 
@@ -66,5 +77,10 @@ unused: avalanche transceiver
 `@list` picks the overlay a missed item goes to; the default is the trip's
 first list after `base`.
 
-`trips pack --review <trip.md>` proposes `+`/`-` lines for the overlays;
-`--apply` appends them.
+`trips pack --review <trip.md>` proposes overlay changes; `--apply` makes them:
+
+- missed item → `+ item` in the top (unsectioned) part of the overlay — or, if
+  the overlay strikes it (`~ item`), deletes that strike line instead;
+- unused item → `~ item` under the item's section — or, if the overlay itself
+  added it, deletes that line instead;
+- `@list` naming an unknown list is an error; `[ ]` boxes in the review are ignored.
