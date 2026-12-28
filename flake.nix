@@ -103,7 +103,10 @@
           # runs with --format jpeg; it is not needed for the CLI itself or its
           # tests (the WebP encoder from Pillow covers the test path).
           makeWrapperArgs = [
-            "--prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.mozjpeg ]}"
+            "--prefix"
+            "PATH"
+            ":"
+            "${pkgs.lib.makeBinPath [ pkgs.mozjpeg ]}"
           ];
           meta.mainProgram = "trips";
         };

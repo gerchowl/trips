@@ -13,6 +13,8 @@ from . import (
     cli_geo,
     cli_views,
     dedup,
+    diff,
+    export,
     index,
     media,
     observations,
@@ -102,6 +104,8 @@ def build_parser() -> argparse.ArgumentParser:
     cli_views.register(sub)
     cli_calendar.register(sub)
     media.register(sub)
+    diff.register(sub)
+    export.register(sub)
     return parser
 
 

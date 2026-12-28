@@ -103,3 +103,23 @@ Copyright: photos belong to the agency/owner. The local cache is for
 personal use only; never commit, never upload to a shared or public
 artifact. An artifact may hotlink the remote URLs but must never host
 the bytes.
+
+## What's changed (`trips diff --since`)
+
+`trips diff --since <YYYY-MM-DD>` (or `--since last` with `--mark`) lists
+what moved since that moment: new / removed listings, changed effective
+fields with provenance, newly blocked or freed nights, week-price deltas
+per `(currency, basis)`, added or removed photos. `--json` for machine
+output. The "before" state is the fold of observations with `seenAt <
+since`; the "after" state folds all observations — same semantics as
+`trips show`.
+
+## Export a snapshot (`trips export`)
+
+`trips export --out DIR` writes `DIR/trips-export.json`: a versioned JSON
+contract (see `.trips/schemas/export.md`) for frontends — one record per
+effective id with fields+provenance, conflicts, availability per night,
+current prices, walks, and the gallery (local `media/` path when
+`trips media pull` has fetched that size, remote URL otherwise).
+Deterministic: sorted everywhere; `--stamp <iso>` pins `generatedAt` for
+reproducible snapshots.
