@@ -123,6 +123,19 @@ CREATE TABLE prices (
 );
 CREATE INDEX prices_curve ON prices (effective_id, checkin);
 CREATE INDEX conflicts_id ON conflicts (id, field);
+CREATE TABLE availability (
+  effective_id TEXT NOT NULL,
+  night TEXT NOT NULL,            -- ISO date, 1 row per observable night
+  status TEXT NOT NULL,           -- blocked | free
+  arrival INTEGER NOT NULL,       -- 1 if the availability lookup lists `night` as a start date
+  seenAt TEXT NOT NULL,           -- the lookup this row came from
+  source TEXT NOT NULL,
+  sourceRef TEXT NOT NULL,
+  windowFrom TEXT NOT NULL,
+  windowTo TEXT NOT NULL,
+  PRIMARY KEY (effective_id, night)
+);
+CREATE INDEX availability_night ON availability (night);
 """
 
 
@@ -144,7 +157,14 @@ class Listing:
     source: str
     ref: str
     by_view: dict[str, dict[str, Cell]] = field(default_factory=dict)
+    # Latest detail availability (what the listings table shows); None until a
+    # detail observation with an `availability` block is seen.
     availability: Cell | None = None
+    # Every detail availability Cell we have observed for this listing, in
+    # seenAt order. availability_rows picks the newest *informative* one
+    # (see `_availability_degenerate`): without this, a later empty refresh
+    # would silently shadow an earlier informative one.
+    availability_history: list[Cell] = field(default_factory=list)
     last_seen: str = ""
 
     def merged(self) -> dict[str, Cell]:
@@ -190,7 +210,9 @@ def fold_listings(observations: list[dict[str, Any]]) -> dict[tuple[str, str], L
                 continue
             cells[name] = Cell(normalize(value), view, seen, *key)
         if view == "detail" and obs.get("availability") is not None:
-            listing.availability = Cell(normalize(obs["availability"]), view, seen, *key)
+            cell = Cell(normalize(obs["availability"]), view, seen, *key)
+            listing.availability = cell
+            listing.availability_history.append(cell)
         listing.last_seen = max(listing.last_seen, seen)
     return listings
 
@@ -466,6 +488,100 @@ def availability_window(availability: Any) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _availability_degenerate(av: Any) -> bool:
+    """A detail lookup is uninformative when it declares a window but lists
+    no blocked nights and no start dates: we skip it when picking the newest,
+    so an earlier informative lookup is not shadowed by an empty refresh."""
+    if not isinstance(av, dict):
+        return True
+    blocked = av.get("blocked")
+    starts = av.get("starts")
+    has_blocked = isinstance(blocked, list) and any(isinstance(b, str) for b in blocked)
+    has_starts = isinstance(starts, list) and bool(starts)
+    return not (has_blocked or has_starts)
+
+
+def _is_arrival(entry: Any) -> bool:
+    """True iff the start entry offers at least one bookable stay from that date.
+
+    New shape: `{date, nights: [...]}` — arrival when `nights` is a non-empty
+    list. Legacy shape (as produced by some adapters): `{date, bookableEnds:
+    [...]}` — arrival when `bookableEnds` is a non-empty list. A bare string
+    (just a date) is NOT an arrival by itself; it has to carry duration or
+    end info."""
+    if not isinstance(entry, dict):
+        return False
+    nights_ = entry.get("nights")
+    if isinstance(nights_, list) and nights_:
+        return True
+    ends = entry.get("bookableEnds")
+    return isinstance(ends, list) and bool(ends)
+
+
+def availability_rows(eid: str, listings: list[Listing]) -> list[tuple]:
+    """Night-by-night availability rows from the freshest `detail` observation.
+
+    Rule for multi-listing effective records: the single newest `detail`
+    lookup that carries an availability block wins; the other listings'
+    availabilities are ignored for the matrix (documented in
+    schemas/observation.md). A "degenerate" lookup (a window with no
+    blocked nights and no start dates) is skipped in favour of an earlier
+    informative one; if every candidate is degenerate, the newest still
+    wins. Nights outside the window get no row (the reader shows them as
+    unknown).
+    """
+    # Flatten every detail availability Cell across listings; pick the newest
+    # informative one. If every candidate is degenerate, the newest wins.
+    candidates: list[tuple[Listing, Cell]] = []
+    for li in listings:
+        for cell in li.availability_history or ([li.availability] if li.availability else []):
+            candidates.append((li, cell))
+    if not candidates:
+        return []
+    informative = [(li, c) for li, c in candidates if not _availability_degenerate(c.value)]
+    pool = informative or candidates
+    chosen_li, cell = max(pool, key=lambda t: (t[1].seen_at, t[0].source, t[0].ref))
+    av = cell.value if isinstance(cell.value, dict) else {}
+    start = _as_date(av.get("from"))
+    end = _as_date(av.get("to"))
+    if start is None or end is None or end < start:
+        return []
+    blocked: set[str] = set()
+    for raw in av.get("blocked") or []:
+        if isinstance(raw, str):
+            blocked.add(raw)
+    arrivals: set[str] = set()
+    starts = av.get("starts")
+    if isinstance(starts, list):
+        for entry in starts:
+            if not _is_arrival(entry):
+                continue
+            day = entry.get("date") if isinstance(entry, dict) else entry
+            if isinstance(day, str):
+                arrivals.add(day)
+    seen = cell.seen_at
+    rows = []
+    from_iso, to_iso = start.isoformat(), end.isoformat()
+    cursor = start
+    while cursor <= end:
+        iso = cursor.isoformat()
+        rows.append(
+            (
+                eid,
+                iso,
+                "blocked" if iso in blocked else "free",
+                1 if iso in arrivals else 0,
+                seen,
+                chosen_li.source,
+                chosen_li.ref,
+                from_iso,
+                to_iso,
+            )
+        )
+        cursor += timedelta(days=1)
+    return rows
+
+
 # ---------------------------------------------------------------- build
 
 
@@ -523,6 +639,7 @@ def build(
         "effective_fields": [],
         "conflicts": [],
         "prices": [],
+        "availability": [],
     }
     for key in sorted(listings):
         li = listings[key]
@@ -579,6 +696,9 @@ def build(
         if eid is not None:
             rows["prices"] += price_rows(eid, obs, tags)
     rows["prices"].sort(key=lambda r: tuple("" if v is None else str(v) for v in r))
+    for e in sorted(effective, key=lambda e: e.id):
+        rows["availability"] += availability_rows(e.id, e.listings)
+    rows["availability"].sort(key=lambda r: (r[0], r[1]))
     return rows
 
 
