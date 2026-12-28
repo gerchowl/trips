@@ -72,12 +72,21 @@ def _cmd_walk(args: argparse.Namespace) -> int:
             at_boarding=walk.boarding_names(args.destination),
             on=args.date,
         )
+        kept = 0
+        if not args.from_index:
+            walks, summary, kept = walk.keep_implicit(args.destination, walks, summary)
         path = walk.write_walks(args.destination, walks, source, summary)
     except (RecordError, URLError, OSError, ValueError) as exc:
         return _fail("walk", exc)
     places = len({w["place"] for w in walks})
     calls = getattr(elevation, "calls", 0)
     print(f"{path}: {len(walks)} walks for {places} place(s); {calls} elevation call(s)")
+    if kept:
+        print(
+            f"trips walk: kept {kept} implicit record(s) from the previous walks.yml unchanged; "
+            "use --from-index to recompute them",
+            file=sys.stderr,
+        )
     return 0
 
 

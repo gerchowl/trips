@@ -63,6 +63,8 @@ def build_data(dest: Path, from_index: bool = False) -> dict[str, Any]:
     nearest: dict[tuple[str, str], dict[str, Any]] = {}
     for w in walks:
         key = (w["place"], w["poiKind"])
+        if not isinstance(w.get("minutes"), int | float):
+            continue  # null minutes: no route found
         if key not in nearest or w["minutes"] < nearest[key]["minutes"]:
             nearest[key] = w
     places = []

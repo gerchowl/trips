@@ -16,6 +16,7 @@ kept in `conflicts`, never resolved silently.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
@@ -93,13 +94,14 @@ CREATE TABLE effective_fields (
 CREATE TABLE conflicts (
   id TEXT NOT NULL,
   field TEXT NOT NULL,
+  kind TEXT NOT NULL,             -- override (place file vs listing) | conflict (listings disagree)
   value TEXT NOT NULL,
   origin TEXT NOT NULL,
   fromSource TEXT,
   fromRef TEXT,
   fromView TEXT,
   seenAt TEXT,
-  chosen INTEGER NOT NULL
+  chosen INTEGER NOT NULL         -- override: place value; conflict: preferred listing value
 );
 CREATE TABLE prices (
   effective_id TEXT NOT NULL,
@@ -113,8 +115,11 @@ CREATE TABLE prices (
   basis TEXT,
   includes TEXT,
   seenAt TEXT NOT NULL,
-  isoWeek TEXT,
-  seasonTag TEXT
+  isoWeek TEXT,                   -- ISO week of checkin
+  seasonTag TEXT,                 -- season tag of the checkin week
+  seasonTags TEXT,                -- JSON list: every tag the stay's nights touch
+  windowFrom TEXT,                -- availability window of the same lookup, if any
+  windowTo TEXT
 );
 CREATE INDEX prices_curve ON prices (effective_id, checkin);
 CREATE INDEX conflicts_id ON conflicts (id, field);
@@ -190,12 +195,29 @@ def fold_listings(observations: list[dict[str, Any]]) -> dict[tuple[str, str], L
     return listings
 
 
+def _numeric(value: Any) -> Any:
+    """'4' → 4, '5.5' → 5.5; anything else unchanged (recursively)."""
+    if isinstance(value, str):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return value
+        if math.isfinite(number):
+            return int(number) if number.is_integer() else number
+        return value
+    if isinstance(value, dict):
+        return {k: _numeric(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_numeric(v) for v in value]
+    return value
+
+
 def _same(name: str, a: Any, b: Any) -> bool:
     if name == "geo" and isinstance(a, dict) and isinstance(b, dict):
         ga, gb = geo_of({"geo": a}), geo_of({"geo": b})
         if ga and gb:
             return haversine_m(ga, gb) <= GEO_CONFLICT_M
-    return canonical_json(a) == canonical_json(b)
+    return canonical_json(_numeric(a)) == canonical_json(_numeric(b))
 
 
 def _ignored(name: str) -> bool:
@@ -209,7 +231,7 @@ class Effective:
     place: str | None
     destination: str | None
     fields: dict[str, Cell]
-    conflicts: list[tuple[str, Cell, bool]]
+    conflicts: list[tuple[str, str, Cell, bool]]  # (field, kind, cell, chosen)
     listings: list[Listing]
     status: str | None = None
     score: float | None = None
@@ -243,20 +265,36 @@ def fold_effective(
         if name not in PLACE_META and value is not None
     }
     fields: dict[str, Cell] = {}
-    conflicts: list[tuple[str, Cell, bool]] = []
+    conflicts: list[tuple[str, str, Cell, bool]] = []
     for name in sorted(set(machine) | set(human_cells)):
         cells = sorted(machine.get(name, []), key=lambda c: c.rank, reverse=True)
-        chosen = human_cells.get(name) or cells[0]
+        best = cells[0] if cells else None
+        chosen = human_cells.get(name) or best
         fields[name] = chosen
         if _ignored(name):
             continue
-        everyone = ([human_cells[name]] if name in human_cells else []) + cells
-        distinct: list[Cell] = []
-        for cell in everyone:
-            if not any(_same(name, cell.value, d.value) for d in distinct):
-                distinct.append(cell)
-        if len(distinct) > 1:
-            conflicts += [(name, c, c is chosen) for c in distinct]
+        # override: the place file says Y, a listing (its best view) says X
+        if name in human_cells:
+            mine = human_cells[name]
+            portal: list[Cell] = []
+            for listing in listings:
+                cell = listing.merged().get(name)
+                if cell is not None and not _same(name, cell.value, mine.value):
+                    if not any(_same(name, cell.value, p.value) for p in portal):
+                        portal.append(cell)
+            if portal:
+                conflicts.append((name, "override", mine, True))
+                conflicts += [(name, "override", c, False) for c in portal]
+        # conflict: listings disagree within one view (detail vs detail, search vs search);
+        # search vs detail of one listing is expected and never a conflict
+        for view in sorted({c.view for c in cells}):
+            in_view = [c for c in cells if c.view == view]
+            distinct: list[Cell] = []
+            for cell in in_view:
+                if not any(_same(name, cell.value, d.value) for d in distinct):
+                    distinct.append(cell)
+            if len(distinct) > 1:
+                conflicts += [(name, "conflict", c, c is distinct[0]) for c in distinct]
     human = human or {}
     return Effective(
         id=eid,
@@ -384,6 +422,7 @@ def normalize_prices(prices: Any) -> list[dict[str, Any]]:
 
 def price_rows(eid: str, obs: dict[str, Any], tags: dict[str, dict[str, Any]]) -> list[tuple]:
     rows = []
+    window = availability_window(obs.get("availability"))
     for p in normalize_prices(obs.get("prices")):
         checkin: date | None = p["checkin"]
         rows.append(
@@ -401,9 +440,30 @@ def price_rows(eid: str, obs: dict[str, Any], tags: dict[str, dict[str, Any]]) -
                 obs["seenAt"],
                 seasons.iso_week(checkin) if checkin else None,
                 seasons.tag_for(checkin, tags) if checkin else None,
+                json.dumps(stay_tags(checkin, p["nights"], tags)) if checkin else None,
+                window[0],
+                window[1],
             )
         )
     return rows
+
+
+def stay_tags(checkin: date, nights: int | None, tags: dict[str, dict[str, Any]]) -> list[str]:
+    """Season tags of every night of the stay, in order of first appearance."""
+    out: list[str] = []
+    for i in range(max(nights or 1, 1)):
+        tag = seasons.tag_for(checkin + timedelta(days=i), tags)
+        if tag not in out:
+            out.append(tag)
+    return out
+
+
+def availability_window(availability: Any) -> tuple[str | None, str | None]:
+    if isinstance(availability, dict):
+        start, end = _as_date(availability.get("from")), _as_date(availability.get("to"))
+        if start and end and end >= start:
+            return start.isoformat(), end.isoformat()
+    return None, None
 
 
 # ---------------------------------------------------------------- build
@@ -498,12 +558,13 @@ def build(
                     cell.seen_at or None,
                 )
             )
-        for name, cell, chosen in e.conflicts:
+        for name, kind, cell, chosen in e.conflicts:
             origin = "place" if cell.view == "place" else "listing"
             rows["conflicts"].append(
                 (
                     e.id,
                     name,
+                    kind,
                     canonical_json(cell.value),
                     origin,
                     cell.source,

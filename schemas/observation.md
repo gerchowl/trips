@@ -75,9 +75,26 @@ season tag from `seasons.yml` (Easter: Easter Sunday's ISO week and the next).
 | `{kind: lowest, amount, currency, basis}` | an undated "from" price |
 
 Entries without a numeric `amount` or with an invalid date are skipped.
-A season curve is one snapshot per lookup: `trips show` treats the newest
-detail lookup as current (a week missing from it is no longer offered) and
-shows the change against the lookup before.
+Each row also stores `seasonTags`, every tag the stay's nights touch (a stay
+from 19 December gets `winter-offpeak` and `christmas-newyear`), and the
+availability window (`from`/`to`) of the same lookup.
+
+Currencies and bases are never mixed: `trips show` prints one curve per
+(measure, currency, basis), where measure `week` is the week curve plus quotes
+and period prices, and `cheapest` is the cheapest stay starting that day.
+`trips list` shows `weekFrom` (cheapest upcoming 7-night week price, labelled
+with currency and basis) apart from `lowestListed` (undated "from" price);
+`--max-price`, `--week` and `--sort price` compare in one `--currency`
+(default CHF) and leave out records priced only in others, with a note.
+`--week YYYY-Www` matches 7-night stays whose **check-in** falls in that ISO
+week; `cheapest` rows are not used.
+
+Snapshots: the newest lookup of a listing that contains a curve kind (`week`
+and `cheapest` tracked separately) is authoritative for that kind, but only
+inside its own availability window. A check-in missing from it is
+`not-offered` inside the window; outside it, or when the lookup has no window,
+the older value stays (status `older-lookup`). Changes are against the lookup
+before.
 
 ## Rules
 
@@ -97,9 +114,13 @@ current state of one `(source, sourceRef)` — per field the newest value of the
 best view (detail > search > quote). An **effective** record is what
 `trips show` / `trips list` display: per place, the place file's own facts win,
 then the best and newest value across its aliased listings; a listing without a
-place is an implicit record with id `source:sourceRef`. Machine values that
-disagree are kept in `conflicts` (names, urls, addresses, `extra.*` and geo
-within 50 m are not counted).
+place is an implicit record with id `source:sourceRef`. Differences are kept
+in `conflicts`, never resolved silently: `kind: override` where the place file
+says one thing and a listing another (the place file wins; `trips show` prints
+"… says X, you say Y"), `kind: conflict` where listings disagree within one
+view (detail vs detail, search vs search; a listing's search vs its own detail
+is expected and not counted). Numeric strings compare as numbers; names, urls,
+addresses, `extra.*` and geo within 50 m are not counted.
 
 Linking: once a listing is confirmed to be a known place, add
 `{source, ref: sourceRef}` to that place's `aliases`. `trips dedup` proposes

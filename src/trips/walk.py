@@ -839,6 +839,30 @@ def write_walks(
     return path
 
 
+def keep_implicit(
+    dest: Path, walks: list[dict[str, Any]], summary: list[dict[str, Any]] | None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, int]:
+    """Carry over rows of implicit records (`source:sourceRef`, written by
+    `--from-index`) from the existing walks.yml, so a run over place files only
+    does not drop them. Returns (walks, summary, number of records kept)."""
+    doc = _walks_doc(dest)
+    computed = {w["place"] for w in walks} | {p["place"] for p in summary or []}
+    kept_walks = [
+        w
+        for w in doc.get("walks") or []
+        if ":" in str(w.get("place")) and w.get("place") not in computed
+    ]
+    kept_places = [
+        p
+        for p in doc.get("places") or []
+        if ":" in str(p.get("place")) and p.get("place") not in computed
+    ]
+    kept = {w["place"] for w in kept_walks} | {p["place"] for p in kept_places}
+    if summary is not None or kept_places:
+        summary = list(summary or []) + kept_places
+    return walks + kept_walks, summary, len(kept)
+
+
 def _walks_doc(dest: Path) -> dict[str, Any]:
     path = dest / poi_mod.POIS_DIR / WALKS_FILE
     if not path.exists():
