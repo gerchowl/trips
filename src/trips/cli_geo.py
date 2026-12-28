@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import date
 from pathlib import Path
 from urllib.error import URLError
 
 from . import map as mapview
 from . import pois, walk
 from .records import RecordError
+
+
+def _positive(value: str) -> float:
+    number = float(value)
+    if not number > 0:
+        raise argparse.ArgumentTypeError(f"must be > 0: {value}")
+    return number
 
 
 def _dest(path: str) -> Path:
@@ -47,9 +55,21 @@ def _cmd_walk(args: argparse.Namespace) -> int:
             else walk.SwisstopoProfile(args.destination / pois.POIS_DIR / "elevation-cache.json")
         )
         walks = walk.compute(
-            args.destination, engine, elevation, per_kind=args.per_kind, factor=args.ski_boots
+            args.destination,
+            engine,
+            elevation,
+            per_kind=args.per_kind,
+            factor=args.ski_boots,
+            warn=lambda msg: print(f"trips walk: warning: {msg}", file=sys.stderr),
         )
-        path = walk.write_walks(args.destination, walks, source)
+        summary = walk.to_lift(
+            walks,
+            pois.load_destination(args.destination),
+            timetable=walk.load_timetable(args.destination),
+            at_boarding=walk.boarding_names(args.destination),
+            on=args.date,
+        )
+        path = walk.write_walks(args.destination, walks, source, summary)
     except (RecordError, URLError, OSError, ValueError) as exc:
         return _fail("walk", exc)
     places = len({w["place"] for w in walks})
@@ -78,10 +98,10 @@ def register(sub: argparse._SubParsersAction) -> None:
 
     w = sub.add_parser("walk", help="walking routes from places to the nearest POIs")
     w.add_argument("destination", type=_dest)
-    w.add_argument("--per-kind", type=int, default=walk.DEFAULT_PER_KIND)
+    w.add_argument("--per-kind", type=int, default=walk.DEFAULT_PER_KIND, help="POIs per kind")
     w.add_argument(
         "--ski-boots",
-        type=float,
+        type=_positive,
         nargs="?",
         const=walk.SKI_BOOTS_FACTOR,
         default=1.0,
@@ -89,6 +109,11 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     w.add_argument("--no-elevation", action="store_true", help="flat time estimate, no network")
     w.add_argument("--footways-file", type=Path, help="cached Overpass footway JSON")
+    w.add_argument(
+        "--date",
+        type=date.fromisoformat,
+        help="navette timetable period for this day (default: the main period)",
+    )
     w.set_defaults(func=_cmd_walk)
 
     m = sub.add_parser("map", help="static HTML map of places, POIs and walks")

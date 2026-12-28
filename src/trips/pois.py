@@ -28,15 +28,24 @@ KINDS = (
     "lift-station",
     "beginner-lift",
     "funicular-station",
+    "lift-top",
     "navette-stop",
     "bus-stop",
     "rail-station",
 )
-# Stations served only by these count as beginner lifts, not as the way onto the mountain.
-BEGINNER_LIFT_TYPES = {"magic_carpet", "rope_tow", "zip_line"}
+# Kinds where you can board from the village; `lift-top` (top and middle stations) is kept
+# for the map but never chosen as the nearest lift.
+BOARDING_KINDS = {"lift-station", "beginner-lift", "funicular-station"}
+# Stations whose boarding lines are only these count as beginner lifts.
+BEGINNER_LIFT_TYPES = {"magic_carpet", "rope_tow"}
+# Not a way onto the mountain at all.
+IGNORED_LINE_TYPES = {"zip_line", "goods"}
 # A bus stop run by a tourist office is a local shuttle ("navette"), not a regional line.
 _TOURIST_OFFICE = re.compile(r"touris|verkehrsverein|office du tourisme", re.IGNORECASE)
-MERGE_RADIUS_M = 25.0
+_NAVETTE_NAME = re.compile(r"navette|shuttle|ski.?bus", re.IGNORECASE)
+MERGE_RADIUS_M = 25.0  # any two POIs of the same kind this close are one
+SHARED_LINE_MERGE_M = 80.0  # stations at the same end of the same line
+LINE_END_RADIUS_M = 60.0  # a station "serves" a line whose end is this close
 NAME_FROM_LINE_RADIUS_M = 500.0
 POIS_FILE = "pois.yml"
 POIS_DIR = "pois"
@@ -50,6 +59,12 @@ class DestinationConfig:
     bbox: tuple[float, float, float, float] | None  # south, west, north, east
     navette_operators: list[str] = field(default_factory=list)
     funicular_operators: list[str] = field(default_factory=list)
+    # Override: the only lift/funicular boarding points `walk` uses (names, osm ids, or
+    # {name, geo: {lat, lon}} mappings). Empty = automatic station detection.
+    boarding_points: list[Any] = field(default_factory=list)
+    # Rough navette timing for `toLift`: wait = headway / 2, plus the ride.
+    navette_headway_min: float = 15.0
+    navette_ride_min: float = 5.0
 
 
 def load_destination(dest: Path) -> DestinationConfig:
@@ -70,7 +85,51 @@ def load_destination(dest: Path) -> DestinationConfig:
         bbox=parsed,
         navette_operators=[str(v) for v in meta.get("navetteOperators") or []],
         funicular_operators=[str(v) for v in meta.get("funicularOperators") or []],
+        boarding_points=_boarding_points(meta.get("boardingPoints"), readme),
+        **_navette_timing(meta.get("navette"), readme),
     )
+
+
+def _navette_timing(value: Any, readme: Path) -> dict[str, float]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise RecordError(f"{readme}: navette must be {{headwayMinutes, rideMinutes}}")
+    out = {}
+    for key, attr in (
+        ("headwayMinutes", "navette_headway_min"),
+        ("rideMinutes", "navette_ride_min"),
+    ):
+        if key in value:
+            number = _float(value[key])
+            if number is None or number < 0:
+                raise RecordError(f"{readme}: navette.{key} must be a number >= 0")
+            out[attr] = number
+    return out
+
+
+def _boarding_points(value: Any, readme: Path) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise RecordError(f"{readme}: boardingPoints must be a list")
+    for item in value:
+        if isinstance(item, str) and item.strip():
+            continue
+        if isinstance(item, dict) and (item.get("name") or item.get("osmId")):
+            geo = item.get("geo")
+            if geo is not None and not (
+                isinstance(geo, dict)
+                and _float(geo.get("lat")) is not None
+                and _float(geo.get("lon")) is not None
+            ):
+                raise RecordError(f"{readme}: boardingPoints geo needs lat and lon: {item!r}")
+            continue
+        raise RecordError(
+            f"{readme}: boardingPoints entries are a POI name / osm id or "
+            f"{{name, geo: {{lat, lon}}}}: {item!r}"
+        )
+    return value
 
 
 def overpass_query(bbox: tuple[float, float, float, float]) -> str:
@@ -85,6 +144,7 @@ def overpass_query(bbox: tuple[float, float, float, float]) -> str:
   node["railway"~"^(station|halt)$"]{b};
   way["aerialway"]{b};
   way["railway"="funicular"]{b};
+  relation["route"="bus"]{b};
 );
 out geom;"""
 
@@ -105,6 +165,10 @@ def _is_line(tags: dict[str, Any]) -> bool:
     return tags.get("aerialway") not in (None, "station") or tags.get("railway") == "funicular"
 
 
+def _line_type(tags: dict[str, Any]) -> str:
+    return tags.get("aerialway") or tags.get("railway") or "unknown"
+
+
 def _center(element: dict[str, Any]) -> tuple[float, float] | None:
     if "lat" in element and "lon" in element:
         return float(element["lat"]), float(element["lon"])
@@ -120,6 +184,7 @@ def _center(element: dict[str, Any]) -> tuple[float, float] | None:
 
 
 def _endpoints(element: dict[str, Any]) -> list[tuple[float, float]]:
+    """[first, last] node of a way drawn with geometry (lifts are drawn uphill)."""
     geometry = element.get("geometry")
     if isinstance(geometry, list) and len(geometry) >= 2:
         first, last = geometry[0], geometry[-1]
@@ -134,8 +199,42 @@ def _matches(operator: str | None, names: list[str]) -> bool:
     return bool(operator) and any(operator.casefold() == n.casefold() for n in names)
 
 
-def classify(element: dict[str, Any], config: DestinationConfig) -> str | None:
-    """Kind of a point element, or None if it is not a POI we keep."""
+def _float(value: Any) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _navette_stop_ids(elements: list[dict[str, Any]], config: DestinationConfig) -> set[int]:
+    """Stop nodes that belong to a bus route relation run by a navette operator."""
+    ids: set[int] = set()
+    for rel in elements:
+        if rel.get("type") != "relation":
+            continue
+        tags = rel.get("tags") or {}
+        operator = tags.get("operator")
+        name = " ".join(str(tags.get(k, "")) for k in ("name", "ref", "network"))
+        if not (
+            _matches(operator, config.navette_operators)
+            or (operator and _TOURIST_OFFICE.search(operator))
+            or _NAVETTE_NAME.search(name)
+        ):
+            continue
+        for member in rel.get("members") or []:
+            if member.get("type") == "node" and "ref" in member:
+                ids.add(int(member["ref"]))
+    return ids
+
+
+def classify(
+    element: dict[str, Any], config: DestinationConfig, navette_ids: set[int] | None = None
+) -> str | None:
+    """Base kind of a point element, or None if it is not a POI we keep.
+
+    Stations come out as `lift-station` / `funicular-station` here; `normalize` then
+    decides from their lines whether they are boarding points or tops.
+    """
     tags = element.get("tags") or {}
     operator = tags.get("operator")
     if tags.get("aerialway") == "station":
@@ -148,8 +247,11 @@ def classify(element: dict[str, Any], config: DestinationConfig) -> str | None:
         tags.get("public_transport") == "platform" and tags.get("bus") == "yes"
     )
     if is_bus:
-        if _matches(operator, config.navette_operators) or (
-            operator and _TOURIST_OFFICE.search(operator)
+        if (
+            _matches(operator, config.navette_operators)
+            or (operator and _TOURIST_OFFICE.search(operator))
+            or _NAVETTE_NAME.search(str(tags.get("name", "")))
+            or (element.get("type") == "node" and element.get("id") in (navette_ids or set()))
         ):
             return "navette-stop"
         return "bus-stop"
@@ -157,12 +259,19 @@ def classify(element: dict[str, Any], config: DestinationConfig) -> str | None:
 
 
 def normalize(overpass_json: dict[str, Any], config: DestinationConfig) -> list[dict[str, Any]]:
-    """Overpass elements → POI records, deterministic order, near-duplicates merged."""
+    """Overpass elements → POI records, deterministic order, duplicates merged."""
     elements = overpass_json.get("elements") or []
-    lines = [e for e in elements if e.get("type") == "way" and _is_line(e.get("tags") or {})]
+    navette_ids = _navette_stop_ids(elements, config)
+    lines = [
+        e
+        for e in elements
+        if e.get("type") == "way"
+        and _is_line(e.get("tags") or {})
+        and _line_type(e.get("tags") or {}) not in IGNORED_LINE_TYPES
+    ]
     pois: list[dict[str, Any]] = []
     for element in sorted(elements, key=lambda e: (e.get("type", ""), e.get("id", 0))):
-        kind = classify(element, config)
+        kind = classify(element, config, navette_ids)
         if kind is None:
             continue
         where = _center(element)
@@ -175,36 +284,100 @@ def normalize(overpass_json: dict[str, Any], config: DestinationConfig) -> list[
             "operator": tags.get("operator"),
             "geo": {"lat": round(where[0], 7), "lon": round(where[1], 7)},
             "osmId": f"{element.get('type', 'node')}/{element.get('id')}",
+            "uicRef": tags.get("uic_ref"),
+            "ele": _float(tags.get("ele")),
+            "_where": where,
+            "_role": tags.get("aerialway:station"),  # bottom | middle | top, if mapped
         }
-        if tags.get("ele"):
-            try:
-                poi["ele"] = float(tags["ele"])
-            except ValueError:
-                pass
-        if kind in ("lift-station", "funicular-station"):
-            served = _lines_at(where, lines)
-            poi["lines"] = sorted({name for name, _ in served})
-            types = {kind_ for _, kind_ in served}
-            if kind == "lift-station" and types and types <= BEGINNER_LIFT_TYPES:
-                poi["kind"] = "beginner-lift"
-            if not poi["name"]:
-                poi["name"] = _name_from_lines(where, lines)
-        pois.append({k: v for k, v in poi.items() if v not in (None, [])})
-    return _merge_close(pois)
+        pois.append(poi)
+    stations = [p for p in pois if p["kind"] in ("lift-station", "funicular-station")]
+    _assign_station_roles(stations, lines)
+    for poi in pois:
+        if not poi["name"] and poi["kind"] != "bus-stop":
+            poi["name"] = _name_from_lines(poi["_where"], lines)
+    cleaned = [
+        {k: v for k, v in p.items() if not k.startswith("_") and v not in (None, [])}
+        for p in pois
+        if p["kind"] is not None
+    ]
+    return _merge_duplicates(cleaned)
 
 
-def _lines_at(where: tuple[float, float], lines: list[dict[str, Any]]) -> list[tuple[str, str]]:
-    """(name, type) of lift/funicular lines that start or end within 60 m of a station.
+def _stations_at(end: tuple[float, float], stations: list[dict[str, Any]]) -> list[dict]:
+    """Stations within LINE_END_RADIUS_M of a line end, closest first."""
+    near = [s for s in stations if haversine_m(end, s["_where"]) <= LINE_END_RADIUS_M]
+    return sorted(near, key=lambda s: haversine_m(end, s["_where"]))
 
-    Needs line geometry (live `out geom`); a cached pull with centers only yields none.
+
+def _assign_station_roles(stations: list[dict[str, Any]], lines: list[dict[str, Any]]) -> None:
+    """Boarding point vs. top for every station, from the lines it serves.
+
+    1. An explicit `aerialway:station=bottom|middle|top` wins (middle counts as a top).
+    2. Otherwise a station boards if it is the lower end of at least one line it serves:
+       OSM draws lifts uphill, so the first node is the bottom — unless both end stations
+       carry `ele` and the first is higher, then the lower one wins.
+    3. A station serving no line with geometry keeps its base kind, flagged `roleUnknown`.
+    Stations whose boarding lines are all magic carpets / rope tows become `beginner-lift`.
     """
-    served = []
+    boards: dict[int, set[str]] = {id(s): set() for s in stations}
+    tops: dict[int, set[str]] = {id(s): set() for s in stations}
+    names: dict[int, set[str]] = {id(s): set() for s in stations}
     for line in lines:
+        ends = _endpoints(line)
+        if not ends:
+            continue
         tags = line.get("tags") or {}
-        name = tags.get("name") or tags.get("ref")
-        if name and any(haversine_m(where, p) <= 60.0 for p in _endpoints(line)):
-            served.append((name, tags.get("aerialway") or tags.get("railway") or "unknown"))
-    return sorted(set(served))
+        kind = _line_type(tags)
+        at_first, at_last = (_stations_at(p, stations) for p in ends)
+        bottom, top = at_first, at_last
+        first = at_first[0] if at_first else None
+        last = at_last[0] if at_last else None
+        if (
+            first is not None
+            and last is not None
+            and first.get("ele") is not None
+            and last.get("ele") is not None
+            and first["ele"] > last["ele"]
+        ):
+            bottom, top = at_last, at_first
+        label = tags.get("name") or tags.get("ref")
+        for group, role in ((bottom, boards), (top, tops)):
+            for station in group:
+                role[id(station)].add(kind)
+                if label:
+                    names[id(station)].add(label)
+    for s in stations:
+        key = id(s)
+        s["lines"] = sorted(names[key])
+        explicit = s["_role"]
+        if explicit in ("middle", "top"):
+            s["kind"] = "lift-top"
+            continue
+        if explicit == "bottom" or boards[key]:
+            if s["kind"] == "lift-station" and boards[key] and boards[key] <= BEGINNER_LIFT_TYPES:
+                s["kind"] = "beginner-lift"
+            continue
+        if tops[key]:
+            s["kind"] = "lift-top"
+            continue
+        s["roleUnknown"] = True
+    _funicular_fallback([s for s in stations if s.get("roleUnknown")])
+
+
+def _funicular_fallback(unknown: list[dict[str, Any]]) -> None:
+    """Without line geometry: of the funicular stations of one operator, the lowest boards."""
+    by_operator: dict[str, list[dict[str, Any]]] = {}
+    for s in unknown:
+        if s["kind"] == "funicular-station" and s.get("ele") is not None:
+            by_operator.setdefault(str(s.get("operator")), []).append(s)
+    for group in by_operator.values():
+        if len(group) < 2:
+            continue
+        lowest = min(group, key=lambda s: s["ele"])
+        for s in group:
+            s.pop("roleUnknown", None)
+            if s is not lowest:
+                s["kind"] = "lift-top"
 
 
 def _name_from_lines(where: tuple[float, float], lines: list[dict[str, Any]]) -> str | None:
@@ -219,25 +392,32 @@ def _name_from_lines(where: tuple[float, float], lines: list[dict[str, Any]]) ->
     return f"near {best[1]}" if best else None
 
 
-def _merge_close(pois: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Same kind within MERGE_RADIUS_M → one POI (keeps the named one, unions lines)."""
+def _same_place(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    if a["kind"] != b["kind"]:
+        return False
+    if a.get("uicRef") and a.get("uicRef") == b.get("uicRef"):
+        return True
+    d = haversine_m((a["geo"]["lat"], a["geo"]["lon"]), (b["geo"]["lat"], b["geo"]["lon"]))
+    if d <= MERGE_RADIUS_M:
+        return True
+    shared = set(a.get("lines", [])) & set(b.get("lines", []))
+    return bool(shared) and d <= SHARED_LINE_MERGE_M
+
+
+def _merge_duplicates(pois: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One POI per physical stop/station: same kind and (same uic_ref, within 25 m, or at the
+    same end of a shared line within 80 m). Other names become `aliases`."""
     kept: list[dict[str, Any]] = []
     for poi in pois:
-        here = (poi["geo"]["lat"], poi["geo"]["lon"])
-        twin = next(
-            (
-                k
-                for k in kept
-                if k["kind"] == poi["kind"]
-                and haversine_m(here, (k["geo"]["lat"], k["geo"]["lon"])) <= MERGE_RADIUS_M
-            ),
-            None,
-        )
+        twin = next((k for k in kept if _same_place(k, poi)), None)
         if twin is None:
             kept.append(poi)
             continue
-        if not twin.get("name") and poi.get("name"):
-            twin["name"] = poi["name"]
+        name = poi.get("name")
+        if name and not twin.get("name"):
+            twin["name"] = name
+        elif name and name != twin.get("name"):
+            twin["aliases"] = sorted(set(twin.get("aliases", [])) | {name})
         if poi.get("lines"):
             twin["lines"] = sorted(set(twin.get("lines", [])) | set(poi["lines"]))
         twin.setdefault("alsoOsmIds", []).append(poi["osmId"])

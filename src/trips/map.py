@@ -34,10 +34,13 @@ KIND_STYLE = {
     "lift-station": {"color": "#c0392b", "label": "Lift station"},
     "beginner-lift": {"color": "#f1948a", "label": "Beginner lift"},
     "funicular-station": {"color": "#8e44ad", "label": "Funicular"},
+    "lift-top": {"color": "#a6acaf", "label": "Top / middle station", "dim": True},
+    "boarding-point": {"color": "#c0392b", "label": "Lift (boarding point)"},
     "navette-stop": {"color": "#e67e22", "label": "Navette stop"},
     "bus-stop": {"color": "#f1c40f", "label": "Bus stop"},
     "rail-station": {"color": "#7f8c8d", "label": "Rail station"},
 }
+DEFAULT_STYLE = {"color": "#5d6d7e", "label": "Other"}
 STATUS_COLOR = {"candidate": "#2471a3", "stayed": "#1e8449", "avoid": "#566573"}
 
 
@@ -56,6 +59,7 @@ def _parking_text(value: Any) -> str | None:
 
 def build_data(dest: Path) -> dict[str, Any]:
     walks = walk_mod.load_walks(dest)
+    summary = walk_mod.load_summary(dest)
     nearest: dict[tuple[str, str], dict[str, Any]] = {}
     for w in walks:
         key = (w["place"], w["poiKind"])
@@ -75,12 +79,14 @@ def build_data(dest: Path) -> dict[str, Any]:
                 "parking": _parking_text(place.get("parking")),
                 "status": place.get("status") or "candidate",
                 "score": place.get("lastScore"),
+                "toLift": (summary.get(slug) or {}).get("toLift"),
                 "walks": {
                     kind: {
                         "poi": w["poi"],
                         "minutes": w["minutes"],
                         "ascentM": w.get("ascentM"),
                         "winter": w.get("winter"),
+                        "atBoardingPoint": w.get("atBoardingPoint"),
                     }
                     for (p, kind), w in sorted(nearest.items())
                     if p == slug
@@ -105,7 +111,7 @@ def build_data(dest: Path) -> dict[str, Any]:
             for w in nearest.values()
             if w.get("line")
         ],
-        "kinds": KIND_STYLE,
+        "kinds": {**KIND_STYLE, "_default": DEFAULT_STYLE},
         "statusColor": STATUS_COLOR,
     }
 
@@ -134,12 +140,14 @@ const D = JSON.parse(document.getElementById("trips-data").textContent);
 const map = L.map("map");
 L.tileLayer({tiles}, {{maxZoom: 19, attribution: {attribution}}}).addTo(map);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}})[c]);
+const kindStyle = k => D.kinds[k] || D.kinds._default;
 const layers = {{}};
 const bounds = [];
 for (const [kind, style] of Object.entries(D.kinds)) layers[style.label] = L.layerGroup().addTo(map);
 for (const p of D.pois) {{
-  const style = D.kinds[p.kind];
-  L.circleMarker([p.lat, p.lon], {{radius: 5, color: style.color, weight: 2, fillOpacity: 0.8}})
+  const style = kindStyle(p.kind);
+  L.circleMarker([p.lat, p.lon], {{radius: style.dim ? 3 : 5, color: style.color, weight: style.dim ? 1 : 2,
+      opacity: style.dim ? 0.5 : 1, fillOpacity: style.dim ? 0.3 : 0.8}})
     .bindPopup(`<b>${{esc(p.name)}}</b><br>${{esc(style.label)}}` +
                (p.operator ? `<br>${{esc(p.operator)}}` : "") +
                (p.lines ? `<br>${{esc(p.lines.join(", "))}}` : ""))
@@ -147,22 +155,26 @@ for (const p of D.pois) {{
 }}
 const routes = L.layerGroup().addTo(map);
 for (const w of D.walks) {{
-  L.polyline(w.line, {{color: D.kinds[w.kind].color, weight: 3, opacity: 0.7, dashArray: "4 4"}}).addTo(routes);
+  L.polyline(w.line, {{color: kindStyle(w.kind).color, weight: 3, opacity: 0.7, dashArray: "4 4"}}).addTo(routes);
 }}
 const places = L.layerGroup().addTo(map);
 for (const p of D.places) {{
   bounds.push([p.lat, p.lon]);
   const rows = Object.entries(p.walks).map(([kind, w]) =>
-    `<tr><td>${{esc(D.kinds[kind].label)}}</td><td>${{esc(w.minutes)}} min` +
+    `<tr><td>${{esc(kindStyle(kind).label)}}</td><td>${{esc(w.minutes)}} min` +
     (w.ascentM != null ? ` (+${{esc(w.ascentM)}} m)` : "") +
-    `</td><td>${{esc(w.poi)}}${{w.winter === "groomed" ? "" : " *"}}</td></tr>`).join("");
+    `</td><td>${{esc(w.poi)}}${{w.atBoardingPoint ? " (at lift)" : ""}}${{w.winter === "groomed" ? "" : " *"}}</td></tr>`).join("");
+  const t = p.toLift;
+  const toLift = t ? `<b>To lift: ${{esc(t.minutes)}} min</b> ` + (t.via === "navette"
+      ? `(walk ${{esc(t.walkMinutes)}} to ${{esc(t.to)}}, wait ~${{esc(t.waitMinutes)}}, ride ~${{esc(t.rideMinutes)}})`
+      : `(walk to ${{esc(t.to)}})`) + "<br>" : "";
   const facts = [p.beds != null ? `${{p.beds}} beds` : null,
                  p.bedrooms != null ? `${{p.bedrooms}} bedrooms` : null,
                  p.parking, p.score != null ? `score ${{p.score}}` : null].filter(Boolean);
   L.circleMarker([p.lat, p.lon], {{radius: 9, color: "#000", weight: 1,
       fillColor: D.statusColor[p.status] || "#2471a3", fillOpacity: 0.95}})
     .bindPopup(`<div class="popup"><b>${{esc(p.name)}}</b> <small>(${{esc(p.status)}})</small><br>` +
-               `${{esc(facts.join(" · "))}}<table>${{rows}}</table>` +
+               toLift + `${{esc(facts.join(" · "))}}<table>${{rows}}</table>` +
                (rows ? "<small>* winter clearing unverified</small>" : "") + "</div>")
     .addTo(places);
 }}
@@ -185,7 +197,7 @@ legend.addTo(map);
 def render(dest: Path, title: str | None = None) -> str:
     data = build_data(dest)
     # JSON inside <script>: neutralise "</" so a value cannot close the tag.
-    payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     return _PAGE.format(
         title=html.escape(title or f"{dest.name} — places and walks"),
         css=LEAFLET["css"],

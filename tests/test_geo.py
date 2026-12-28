@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -129,8 +130,8 @@ def test_classify_and_merge(dest: Path, tmp_path: Path) -> None:
         ("beginner-lift", "near Kids Carpet"),  # served only by a magic carpet
         ("bus-stop", "Village Square"),  # nodes 1 and 2 merged (10 m apart)
         ("funicular-station", "Lower"),  # operator listed in funicularOperators
-        ("lift-station", "Top"),
-        ("lift-station", "near Sun Chair"),  # unnamed station named after its line
+        ("lift-station", "near Sun Chair"),  # first node of the chair lift = bottom
+        ("lift-top", "Top"),  # last node of the chair lift
         ("navette-stop", "Chapel"),  # operator listed in navetteOperators
         ("navette-stop", "Upper Loop"),  # tourist-office operator
     ]
@@ -327,3 +328,440 @@ def test_snaps_to_main_network_not_isolated_fragment(dest: Path, tmp_path: Path)
     walks = walk.compute(dest, walk.OsmGraphEngine(graph), walk.NoElevation(), per_kind=1)
     funicular = next(w for w in walks if w["poiKind"] == "funicular-station")
     assert funicular["meters"] == pytest.approx(300, abs=15)
+
+
+# ---------------------------------------------------------------- review fixes (#12)
+
+
+def line_way(wid: int, a: tuple[float, float], b: tuple[float, float], **tags) -> dict:
+    """A lift line drawn from a to b (north_m, east_m)."""
+    pa, pb = at(*a), at(*b)
+    return {
+        "type": "way",
+        "id": wid,
+        "tags": tags,
+        "geometry": [{"lat": pa[0], "lon": pa[1]}, {"lat": pb[0], "lon": pb[1]}],
+    }
+
+
+def kinds_of(elements: list[dict], readme: str = DEST_README, tmp: Path | None = None) -> dict:
+    d = tmp or Path("/nonexistent")
+    config = pois.DestinationConfig(
+        path=d, bbox=None, navette_operators=["Shuttle Co"], funicular_operators=["FUN"]
+    )
+    return {p.get("name") or p["osmId"]: p for p in pois.normalize({"elements": elements}, config)}
+
+
+def test_station_role_explicit_tag_wins() -> None:
+    got = kinds_of(
+        [
+            node(1, 0, 0, aerialway="station", name="A", **{"aerialway:station": "top"}),
+            node(2, 500, 0, aerialway="station", name="B", **{"aerialway:station": "bottom"}),
+            node(3, 900, 0, aerialway="station", name="M", **{"aerialway:station": "middle"}),
+            line_way(10, (0, 0), (500, 0), aerialway="gondola", name="G"),
+        ]
+    )
+    assert got["A"]["kind"] == "lift-top"  # first node, but tagged top
+    assert got["B"]["kind"] == "lift-station"  # last node, but tagged bottom
+    assert got["M"]["kind"] == "lift-top"  # middle stations are not boarding points
+
+
+def test_station_role_prefers_lower_end_when_ele_disagrees() -> None:
+    # Line drawn downhill by mistake: first node is the higher station.
+    got = kinds_of(
+        [
+            node(1, 0, 0, aerialway="station", name="Upper", ele="2200"),
+            node(2, 500, 0, aerialway="station", name="Lower", ele="1600"),
+            line_way(10, (0, 0), (500, 0), aerialway="chair_lift", name="C"),
+        ]
+    )
+    assert got["Lower"]["kind"] == "lift-station"
+    assert got["Upper"]["kind"] == "lift-top"
+
+
+def test_station_without_line_geometry_flags_role_unknown_and_funicular_fallback() -> None:
+    got = kinds_of(
+        [
+            node(1, 0, 0, aerialway="station", name="Lonely"),
+            node(2, 0, 100, railway="station", name="Valley", operator="FUN", ele="1650"),
+            node(3, 900, 900, railway="station", name="Summit", operator="FUN", ele="2180"),
+        ]
+    )
+    assert got["Lonely"]["roleUnknown"] is True
+    assert got["Valley"]["kind"] == "funicular-station"
+    assert got["Summit"]["kind"] == "lift-top"
+
+
+def test_zip_line_ignored_and_unnamed_magic_carpet_is_beginner() -> None:
+    got = kinds_of(
+        [
+            node(1, 0, 0, aerialway="station"),
+            line_way(10, (0, 0), (40, 0), aerialway="magic_carpet"),  # unnamed
+            node(2, 300, 300, aerialway="station", name="Zip start"),
+            line_way(11, (300, 300), (600, 600), aerialway="zip_line", name="Zip"),
+        ]
+    )
+    assert got["node/1"]["kind"] == "beginner-lift"
+    assert got["Zip start"].get("roleUnknown") is True  # zip line does not make it a lift
+
+
+def test_duplicates_merge_by_uic_ref_and_shared_line() -> None:
+    got = kinds_of(
+        [
+            # Same uic_ref 70 m apart: one station, both names kept.
+            node(1, 0, 0, aerialway="station", name="Village", uic_ref="85001"),
+            node(2, 0, 70, aerialway="station", name="Lift Name", uic_ref="85001"),
+            line_way(10, (0, 0), (800, 0), aerialway="chair_lift", name="Chair"),
+            # Both ends of a magic carpet 60 m apart serve the same line but are different
+            # roles; two stations at the *same* end 50 m apart merge.
+            node(3, 400, 400, aerialway="station"),
+            node(4, 400, 450, aerialway="station"),
+            line_way(11, (400, 420), (460, 420), aerialway="magic_carpet", name="Carpet"),
+            # Stations 150 m apart on different lines stay separate.
+            node(5, -500, 0, aerialway="station", name="East"),
+            node(6, -500, 150, aerialway="station", name="West"),
+            line_way(12, (-500, 0), (-900, 0), aerialway="t-bar", name="T1"),
+            line_way(13, (-500, 150), (-900, 150), aerialway="t-bar", name="T2"),
+        ]
+    )
+    village = got["Village"]
+    assert village["aliases"] == ["Lift Name"] and village["alsoOsmIds"] == ["node/2"]
+    carpets = [p for p in got.values() if p["kind"] == "beginner-lift"]
+    assert len(carpets) == 1 and carpets[0]["alsoOsmIds"] == ["node/4"]
+    assert "East" in got and "West" in got
+
+
+def test_navette_from_route_relation_and_stop_name() -> None:
+    got = kinds_of(
+        [
+            node(1, 0, 0, highway="bus_stop", name="Plain stop"),
+            node(2, 100, 0, highway="bus_stop", name="Navette Ecole"),
+            {
+                "type": "relation",
+                "id": 99,
+                "tags": {"route": "bus", "operator": "Office du Tourisme Y"},
+                "members": [{"type": "node", "ref": 1, "role": "platform"}],
+            },
+        ]
+    )
+    assert got["Plain stop"]["kind"] == "navette-stop"  # via the relation's operator
+    assert got["Navette Ecole"]["kind"] == "navette-stop"  # via its name
+
+
+def test_lift_top_never_chosen_by_walk(dest: Path, tmp_path: Path) -> None:
+    pois.fetch(dest, tmp_path / "poi.json")
+    graph = walk.build_graph(footway_grid())
+    walks = walk.compute(dest, walk.OsmGraphEngine(graph), walk.NoElevation(), per_kind=6)
+    assert "Top" not in {w["poi"] for w in walks}
+    assert "lift-top" not in {w["poiKind"] for w in walks}
+
+
+class ByTarget:
+    """Fake elevation: a climb of `rise` m for routes ending at given targets."""
+
+    name = "fake"
+
+    def __init__(self, rises: dict[tuple[float, float], float]) -> None:
+        self.rises = rises
+
+    def profile(self, line):
+        end = line[-1]
+        rise = next((r for t, r in self.rises.items() if haversine(end, t) < 5), 0.0)
+        length = sum(haversine(a, b) for a, b in zip(line, line[1:], strict=False))
+        return [(0.0, 1000.0), (length, 1000.0 + rise)]
+
+
+def haversine(a, b):
+    from trips.records import haversine_m
+
+    return haversine_m(a, b)
+
+
+def test_rank_by_minutes_not_meters(dest: Path, tmp_path: Path) -> None:
+    # Two bus stops: 300 m north (steep, +120 m) and 400 m east (flat).
+    elements = [
+        node(1, 300, 0, highway="bus_stop", name="Steep"),
+        node(2, 0, 400, highway="bus_stop", name="Flat"),
+    ]
+    (tmp_path / "two.json").write_text(json.dumps({"elements": elements}), encoding="utf-8")
+    pois.fetch(dest, tmp_path / "two.json")
+    graph = walk.build_graph(footway_grid())
+    fake = ByTarget({at(300, 0): 120.0})
+    walks = walk.compute(dest, walk.OsmGraphEngine(graph), fake, per_kind=1)
+    bus = next(w for w in walks if w["poiKind"] == "bus-stop")
+    assert bus["poi"] == "Flat"  # longer but faster
+    assert bus["ascentM"] == 0
+    boots = walk.compute(dest, walk.OsmGraphEngine(graph), fake, per_kind=1, factor=1.5)
+    assert next(w for w in boots if w["poiKind"] == "bus-stop")["minutes"] == pytest.approx(
+        bus["minutes"] * 1.5, abs=0.1
+    )
+
+
+@pytest.mark.parametrize(
+    ("tags", "ok"),
+    [
+        ({"highway": "footway"}, True),
+        ({"highway": "path", "foot": "no"}, False),
+        ({"highway": "track", "access": "no"}, False),
+        ({"highway": "track", "access": "no", "foot": "yes"}, True),
+        ({"highway": "service", "access": "private"}, False),
+        ({"highway": "service", "access": "private", "foot": "permissive"}, True),
+        ({"highway": "path", "sac_scale": "mountain_hiking"}, True),
+        ({"highway": "path", "sac_scale": "demanding_mountain_hiking"}, False),
+        ({"highway": "path", "sac_scale": "alpine_hiking"}, False),
+    ],
+)
+def test_walkable_access_rules(tags: dict, ok: bool) -> None:
+    assert walk.walkable(tags)[0] is ok
+
+
+def test_busy_road_without_sidewalk_is_penalized() -> None:
+    assert walk.walkable({"highway": "secondary"})[1] > 1
+    assert walk.walkable({"highway": "secondary", "sidewalk": "both"})[1] == 1
+    assert walk.walkable({"highway": "residential"})[1] == 1
+
+
+def test_snap_meters_reported_and_warned(dest: Path, tmp_path: Path) -> None:
+    pois.fetch(dest, tmp_path / "poi.json")
+    (dest / "places" / "alpha.md").write_text(place_md("alpha", 0, -120), encoding="utf-8")
+    graph = walk.build_graph(footway_grid())
+    warnings: list[str] = []
+    walks = walk.compute(dest, walk.OsmGraphEngine(graph), walk.NoElevation(), warn=warnings.append)
+    assert all(w["snapMeters"] >= 115 for w in walks)
+    assert len(warnings) == 1 and "from the nearest footway" in warnings[0]
+
+
+def test_rejects_nonpositive_ski_boots(dest: Path, tmp_path: Path) -> None:
+    pois.fetch(dest, tmp_path / "poi.json")
+    graph = walk.build_graph(footway_grid())
+    with pytest.raises(ValueError, match="ski-boots"):
+        walk.compute(dest, walk.OsmGraphEngine(graph), walk.NoElevation(), factor=0)
+    with pytest.raises(SystemExit):
+        main(["walk", str(dest), "--ski-boots", "-1"])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"<html>502 Bad Gateway</html>", b"[]", b'[{"dist": 0}]', b'{"error": "x"}'],
+)
+def test_swisstopo_malformed_response_is_a_clear_error(tmp_path: Path, body: bytes) -> None:
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return body
+
+    provider = walk.SwisstopoProfile(
+        tmp_path / "c.json", delay_s=0, opener=lambda req, timeout: Resp()
+    )
+    with pytest.raises(ValueError, match="swisstopo profile"):
+        provider.profile([at(0, 0), at(0, 100)])
+    assert not (tmp_path / "c.json").exists()  # nothing bad cached
+
+
+def test_footway_cache_keyed_by_bbox(dest: Path) -> None:
+    calls: list[str] = []
+    grid = footway_grid()
+    walk.footways(dest, None, fetcher=lambda q: calls.append(q) or grid)
+    walk.footways(dest, None, fetcher=lambda q: calls.append(q) or grid)
+    assert len(calls) == 1  # cached
+    (dest / "README.md").write_text(
+        DEST_README.replace("bbox: [45.99, 6.99, 46.02, 7.02]", "bbox: [45.98, 6.98, 46.03, 7.03]"),
+        encoding="utf-8",
+    )
+    walk.footways(dest, None, fetcher=lambda q: calls.append(q) or grid)
+    assert len(calls) == 2 and "45.98" in calls[1]
+
+
+def test_map_unknown_kind_and_full_escaping(dest: Path) -> None:
+    pois.write_pois(
+        dest,
+        [{"kind": "bus-stop", "name": "a<b", "geo": {"lat": 46.0, "lon": 7.0}, "osmId": "x/1"}],
+        "t",
+    )
+    data = mapview.build_data(dest)
+    data["pois"][0]["kind"] = "made-up-kind"
+    assert "_default" in data["kinds"]
+    page = mapview.render(dest)
+    payload = page.split('type="application/json">')[1].split("</script>")[0]
+    assert "<" not in payload and "\\u003c" in payload
+    assert "kindStyle" in page and "D.kinds._default" in page
+
+
+# ---------------------------------------------------------------- boarding points + toLift
+
+
+BOARDING_README = DEST_README.replace(
+    "funicularOperators: [FUN]\n",
+    "funicularOperators: [FUN]\n"
+    "boardingPoints:\n"
+    "  - Lower\n"  # by name (funicular station)
+    "  - {name: Hand Lift, geo: {lat: 46.0, lon: 7.0078}}\n"  # manual coords, ~600 m east
+    "navette: {headwayMinutes: 20, rideMinutes: 6}\n",
+)
+
+
+def test_boarding_points_override_replaces_station_detection(dest: Path, tmp_path: Path) -> None:
+    (dest / "README.md").write_text(BOARDING_README, encoding="utf-8")
+    pois.fetch(dest, tmp_path / "poi.json")
+    graph = walk.build_graph(footway_grid())
+    walks = walk.compute(dest, walk.OsmGraphEngine(graph), walk.NoElevation(), per_kind=2)
+    kinds = {w["poiKind"] for w in walks}
+    assert kinds == {"boarding-point", "navette-stop", "bus-stop"}
+    boarding = sorted(w["poi"] for w in walks if w["poiKind"] == "boarding-point")
+    assert boarding == ["Hand Lift", "Lower"]  # auto-detected "near Sun Chair" ignored
+
+
+def test_boarding_points_unknown_name_is_an_error(dest: Path, tmp_path: Path) -> None:
+    (dest / "README.md").write_text(
+        DEST_README.replace("---\n\n#", "boardingPoints: [Nowhere]\n---\n\n#"), encoding="utf-8"
+    )
+    pois.fetch(dest, tmp_path / "poi.json")
+    graph = walk.build_graph(footway_grid())
+    with pytest.raises(ValueError, match="Nowhere"):
+        walk.compute(dest, walk.OsmGraphEngine(graph), walk.NoElevation())
+
+
+def test_stop_at_boarding_point_is_flagged(dest: Path, tmp_path: Path) -> None:
+    elements = POI_JSON["elements"] + [
+        node(40, -290, 10, highway="bus_stop", name="Funicular Stop", operator="Shuttle Co")
+    ]
+    (tmp_path / "more.json").write_text(json.dumps({"elements": elements}), encoding="utf-8")
+    (dest / "README.md").write_text(BOARDING_README, encoding="utf-8")
+    pois.fetch(dest, tmp_path / "more.json")
+    graph = walk.build_graph(footway_grid())
+    walks = walk.compute(dest, walk.OsmGraphEngine(graph), walk.NoElevation(), per_kind=3)
+    stop = next(w for w in walks if w["poi"] == "Funicular Stop")
+    assert stop["atBoardingPoint"] is True and stop["boardingPoint"] == "Lower"
+    other = next(w for w in walks if w["poi"] == "Chapel")
+    assert other["atBoardingPoint"] is None
+
+
+def _w(place: str, kind: str, poi: str, minutes: float, at: bool = False) -> dict:
+    return {
+        "place": place,
+        "poiKind": kind,
+        "poi": poi,
+        "minutes": minutes,
+        "atBoardingPoint": True if at else None,
+    }
+
+
+def test_to_lift_direct_walk_wins_when_faster() -> None:
+    config = pois.DestinationConfig(path=Path("."), bbox=None)  # default 15 / 5 minutes
+    walks = [_w("a", "boarding-point", "Lift", 8.0), _w("a", "navette-stop", "Square", 2.0)]
+    (summary,) = walk.to_lift(walks, config)
+    assert summary["toLift"] == {"minutes": 8.0, "via": "walk", "to": "Lift", "walkMinutes": 8.0}
+
+
+def test_to_lift_navette_wins_when_faster() -> None:
+    config = pois.DestinationConfig(
+        path=Path("."), bbox=None, navette_headway_min=10, navette_ride_min=4
+    )
+    walks = [
+        _w("a", "boarding-point", "Lift", 25.0),
+        _w("a", "navette-stop", "At Lift", 24.0, at=True),  # at the lift: no ride option
+        _w("a", "navette-stop", "Square", 2.0),
+    ]
+    (summary,) = walk.to_lift(walks, config)
+    assert summary["toLift"] == {
+        "minutes": 11.0,  # 2 walk + 5 wait (headway/2) + 4 ride
+        "via": "navette",
+        "to": "Square",
+        "walkMinutes": 2.0,
+        "waitMinutes": 5.0,
+        "rideMinutes": 4.0,
+        "source": "estimate",
+    }
+
+
+def test_navette_timing_from_readme_and_validation(dest: Path) -> None:
+    (dest / "README.md").write_text(BOARDING_README, encoding="utf-8")
+    config = pois.load_destination(dest)
+    assert (config.navette_headway_min, config.navette_ride_min) == (20.0, 6.0)
+    (dest / "README.md").write_text(
+        BOARDING_README.replace("headwayMinutes: 20", "headwayMinutes: -3"), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="headwayMinutes"):
+        pois.load_destination(dest)
+
+
+def test_cli_writes_to_lift_summary_and_map_shows_it(dest: Path, tmp_path: Path) -> None:
+    (dest / "README.md").write_text(BOARDING_README, encoding="utf-8")
+    footfile = tmp_path / "foot.json"
+    footfile.write_text(json.dumps(footway_grid()), encoding="utf-8")
+    assert main(["pois", "fetch", str(dest), "--from-file", str(tmp_path / "poi.json")]) == 0
+    assert main(["walk", str(dest), "--no-elevation", "--footways-file", str(footfile)]) == 0
+    summary = walk.load_summary(dest)
+    assert summary["alpha"]["toLift"]["via"] in ("walk", "navette")
+    data = mapview.build_data(dest)
+    assert data["places"][0]["toLift"] == summary["alpha"]["toLift"]
+
+
+TIMETABLE = """
+lines:
+  - name: Village Loop
+    loop: true
+    loopMinutes: 12
+    stops:
+      - {name: Square, offsetMinutes: 0}
+      - {name: Chapel, osmName: Chapel, offsetMinutes: 3}
+      - {name: Lift Stop, offsetMinutes: 7}
+      - {name: Far End, offsetMinutes: 9, inferred: true}
+      - {name: No Offset}
+    periods:
+      - {name: main, headwayMinutes: 20, firstDeparture: "08:30", lastDeparture: "17:30"}
+      - {name: holidays, from: 2026-12-20, to: 2027-01-04, headwayMinutes: 10}
+"""
+
+
+def _timetable(tmp_path: Path) -> list[dict]:
+    d = tmp_path / "dest"
+    (d / "pois").mkdir(parents=True)
+    (d / "pois" / "navette.yml").write_text(TIMETABLE, encoding="utf-8")
+    return walk.load_timetable(d)
+
+
+def test_timetable_ride_and_wait(tmp_path: Path) -> None:
+    lines = _timetable(tmp_path)
+    t = walk.navette_timing(lines, "Square", {"lift stop"})
+    assert (t["rideMinutes"], t["waitMinutes"], t["period"]) == (7.0, 10.0, "main")
+    holiday = walk.navette_timing(lines, "Square", {"lift stop"}, on=date(2026, 12, 28))
+    assert (holiday["waitMinutes"], holiday["period"]) == (5.0, "holidays")
+
+
+def test_timetable_loop_wraps_and_inferred_passes_through(tmp_path: Path) -> None:
+    lines = _timetable(tmp_path)
+    t = walk.navette_timing(lines, "Far End", {"lift stop"})
+    assert t["rideMinutes"] == 10.0  # 12 - 9 + 7, around the loop
+    assert t["inferred"] is True
+
+
+def test_timetable_missing_offset_falls_back_to_estimate(tmp_path: Path) -> None:
+    lines = _timetable(tmp_path)
+    assert walk.navette_timing(lines, "No Offset", {"lift stop"}) is None
+    config = pois.DestinationConfig(path=Path("."), bbox=None)
+    walks = [_w("a", "navette-stop", "No Offset", 1.0), _w("a", "navette-stop", "Square", 2.0)]
+    (summary,) = walk.to_lift(walks, config, timetable=lines, at_boarding={"lift stop"})
+    # Square via timetable: 2 + 10 + 7 = 19; No Offset via estimate: 1 + 7.5 + 5 = 13.5.
+    assert summary["toLift"]["to"] == "No Offset" and summary["toLift"]["source"] == "estimate"
+    walks = [_w("a", "navette-stop", "Square", 2.0)]
+    (summary,) = walk.to_lift(walks, config, timetable=lines, at_boarding={"lift stop"})
+    assert summary["toLift"]["source"] == "timetable" and summary["toLift"]["minutes"] == 19.0
+    assert summary["toLift"]["line"] == "Village Loop"
+
+
+def test_timetable_loader_tolerates_junk(tmp_path: Path) -> None:
+    d = tmp_path / "dest"
+    (d / "pois").mkdir(parents=True)
+    (d / "pois" / "navette.yml").write_text(
+        "lines:\n  - not a mapping\n  - {name: X, stops: [{offsetMinutes: 2}, 5], periods: [7]}\n",
+        encoding="utf-8",
+    )
+    (line,) = walk.load_timetable(d)
+    assert line["stops"] == [] and line["periods"] == []
+    assert walk.load_timetable(tmp_path) == []  # no file
