@@ -124,7 +124,9 @@ def main(argv: list[str]) -> int:
             for kind, match in scan_text(line):
                 if not bad:
                     print("check-no-pii: possible personal data in a PUBLIC repo:", file=sys.stderr)
-                print(f"{name}:{lineno}: {kind}: {match}", file=sys.stderr)
+                # Location and kind only: never echo the datum itself into logs.
+                column = line.find(match) + 1
+                print(f"{name}:{lineno}:{column}: {kind}", file=sys.stderr)
                 bad += 1
     return 1 if bad else 0
 
