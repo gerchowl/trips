@@ -1,0 +1,50 @@
+---
+name: trips
+description: Plan and book holiday rentals from a trips instance repo — search sources, draft inquiries, log quotes and deadlines, compare candidates, record the stay review. Use when the user asks to find, inquire about, compare or book accommodation, log a reply or quote, or review a stay.
+---
+
+# trips — booking workflow
+
+Runs inside an **instance repo** (private: sources, places, people,
+destinations). Schemas and templates live in `.trips/` (this generic repo,
+linked by the flake). Read `.trips/schemas/README.md` before writing records.
+
+## Hard rules
+
+- **Draft, never send.** Inquiries and replies are drafted (file or mail
+  draft); the user sends them. Never submit a booking, a payment or a form
+  that commits to anything.
+- **No scheduled scraping.** Searches run only when the user asks. Respect
+  each source's `automation:` field: `never` → the user searches and pastes;
+  `on-demand-ok` → a few pages, logged out, human pace.
+- **Never log in** to a platform account in an automated browser.
+- **Personal data stays in the instance repo.** Nothing about people, dates or
+  prices goes into `.trips/` (public).
+- Keep third-party contact data to what the booking needs.
+
+## Workflow
+
+1. **Plan** — create `destinations/<d>/trips/<YYYY>-W<ww>-<purpose>.md` from
+   `.trips/schemas/trip.md`. Tag the season from `.trips/seasons.yml`; if the
+   lead time is already short, say so first.
+2. **Search** — per source listed in the destination README (local agencies
+   first, platforms last). Every hit becomes/updates a `places/<slug>.md`;
+   **dedupe first**: match against existing places' `aliases`, address, beds,
+   photos before creating a new slug. Add the channel as an alias.
+   Save what was seen (date, price per week, availability) into the place's
+   log — that history is the asset; sites rarely keep it.
+3. **Inquire** — draft from `.trips/templates/inquiry-<lang>.md` in the
+   source's language. Log `sent` with a timestamp in the trip's candidate
+   block once the user confirms they sent it.
+4. **Log replies** — when the user pastes a reply or quote: extract total
+   (with what it includes), `depositDue`, `freeCancelBy`; append a timestamped
+   log line. Flag deadlines within 7 days.
+5. **Compare** — table of candidates: total incl. fees, per-person, cancel
+   deadline, lift walk, prior score. Recommend one, say why.
+6. **Book** — the user books. Then create the `stays/` record
+   (`reservationStatus: confirmed`) and the deadline reminders.
+7. **Review** — after checkout, prompt for the review (1–5 per field + prose)
+   and update the place's `lastScore`/`status`.
+
+Keep every timestamp: whether inquiry tracking is worth its schema is decided
+from this log after the first real bookings (trips#1).

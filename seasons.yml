@@ -1,0 +1,12 @@
+# Season tags and default booking lead times (weeks before arrival by which to
+# send the first inquiry). Defaults are starting guesses for Alpine/Swiss
+# rentals — calibrate per destination from observed sell-out dates.
+# Exact holiday weeks vary by canton/country; destinations may override.
+tags:
+  christmas-newyear: {weeks: [52, 1], leadWeeks: 30}
+  february-sports:   {weeks: [6, 7, 8, 9], leadWeeks: 20}
+  easter:            {weeks: movable, leadWeeks: 12}
+  winter-offpeak:    {leadWeeks: 6}
+  summer-peak:       {weeks: [29, 30, 31, 32], leadWeeks: 16}
+  summer-offpeak:    {leadWeeks: 6}
+  autumn:            {leadWeeks: 4}
