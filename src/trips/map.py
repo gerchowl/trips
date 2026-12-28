@@ -57,7 +57,7 @@ def _parking_text(value: Any) -> str | None:
     return " ".join(bits) or "parking: yes"
 
 
-def build_data(dest: Path) -> dict[str, Any]:
+def build_data(dest: Path, from_index: bool = False) -> dict[str, Any]:
     walks = walk_mod.load_walks(dest)
     summary = walk_mod.load_summary(dest)
     nearest: dict[tuple[str, str], dict[str, Any]] = {}
@@ -66,7 +66,7 @@ def build_data(dest: Path) -> dict[str, Any]:
         if key not in nearest or w["minutes"] < nearest[key]["minutes"]:
             nearest[key] = w
     places = []
-    for place in walk_mod.load_places(dest):
+    for place in walk_mod.load_places(dest, from_index):
         slug = place["_slug"]
         places.append(
             {
@@ -194,8 +194,8 @@ legend.addTo(map);
 """
 
 
-def render(dest: Path, title: str | None = None) -> str:
-    data = build_data(dest)
+def render(dest: Path, title: str | None = None, from_index: bool = False) -> str:
+    data = build_data(dest, from_index)
     # JSON inside <script>: neutralise "</" so a value cannot close the tag.
     payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     return _PAGE.format(
@@ -210,8 +210,8 @@ def render(dest: Path, title: str | None = None) -> str:
     )
 
 
-def write(dest: Path, out: Path | None = None) -> Path:
+def write(dest: Path, out: Path | None = None, from_index: bool = False) -> Path:
     path = out or dest / poi_mod.POIS_DIR / "map.html"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render(dest), encoding="utf-8")
+    path.write_text(render(dest, from_index=from_index), encoding="utf-8")
     return path

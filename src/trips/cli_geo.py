@@ -12,6 +12,8 @@ from . import map as mapview
 from . import pois, walk
 from .records import RecordError
 
+FROM_INDEX_HELP = "every effective record in the destination (listings too), not only place files"
+
 
 def _positive(value: str) -> float:
     number = float(value)
@@ -61,6 +63,7 @@ def _cmd_walk(args: argparse.Namespace) -> int:
             per_kind=args.per_kind,
             factor=args.ski_boots,
             warn=lambda msg: print(f"trips walk: warning: {msg}", file=sys.stderr),
+            from_index=args.from_index,
         )
         summary = walk.to_lift(
             walks,
@@ -80,7 +83,7 @@ def _cmd_walk(args: argparse.Namespace) -> int:
 
 def _cmd_map(args: argparse.Namespace) -> int:
     try:
-        path = mapview.write(args.destination, args.output)
+        path = mapview.write(args.destination, args.output, from_index=args.from_index)
     except (RecordError, OSError, ValueError) as exc:
         return _fail("map", exc)
     print(path)
@@ -98,6 +101,7 @@ def register(sub: argparse._SubParsersAction) -> None:
 
     w = sub.add_parser("walk", help="walking routes from places to the nearest POIs")
     w.add_argument("destination", type=_dest)
+    w.add_argument("--from-index", action="store_true", help=FROM_INDEX_HELP)
     w.add_argument("--per-kind", type=int, default=walk.DEFAULT_PER_KIND, help="POIs per kind")
     w.add_argument(
         "--ski-boots",
@@ -118,5 +122,6 @@ def register(sub: argparse._SubParsersAction) -> None:
 
     m = sub.add_parser("map", help="static HTML map of places, POIs and walks")
     m.add_argument("destination", type=_dest)
+    m.add_argument("--from-index", action="store_true", help=FROM_INDEX_HELP)
     m.add_argument("-o", "--output", type=Path, help="default: <destination>/pois/map.html")
     m.set_defaults(func=_cmd_map)
