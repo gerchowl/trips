@@ -321,6 +321,119 @@ def test_pull_dry_run_does_not_write_files(repo):
     assert all(method == "HEAD" for method, _ in transport.calls)
 
 
+def test_pull_dry_run_reports_plan_and_estimate(repo, capsys):
+    """Dry-run prints: planned counts, HEAD-sampled original bytes, projected
+    on-disk bytes for the chosen --format, estimated duration, and whether
+    --yes would be required. Never downloads bodies."""
+    result = index.build(repo)
+    targets = media.plan_targets(result.path)  # 2 targets (img-a, img-b) at orig
+    bodies, _ = _bodies_for_targets(targets)
+    transport = FakeTransport(bodies=bodies)
+    captured_log: list[str] = []
+
+    stats = media.pull(
+        repo,
+        result.path,
+        PullOptions(per_host_seconds=1.5, dry_run=True, concurrency=4),
+        transport=transport,
+        log=captured_log.append,
+    )
+
+    # No fetches, no files, no manifest.
+    assert stats.fetched == 0 and stats.skipped == 0
+    assert all(method == "HEAD" for method, _ in transport.calls)
+    assert not media.manifest_path(repo / "media").exists()
+
+    assert len(captured_log) == 1, "one combined dry-run report expected"
+    out = captured_log[0]
+    # Plan line: fetch N, skip N, revalidate N; targets + format + size are all named.
+    assert "dry-run:" in out
+    assert "2 target(s)" in out
+    assert "fetch 2" in out and "skip 0" in out and "revalidate 0" in out
+    assert "size=orig" in out and "format=webp" in out
+    # Download estimate from HEADs (fake transport returns len(body) per HEAD).
+    assert "sampled 2 HEAD" in out
+    assert "original" in out
+    # Projected on-disk cites the chosen --format and a ratio.
+    assert "--format webp" in out
+    assert "default ratio 0.30" in out  # no cached webp yet
+    # Duration is derived from per-host spacing.
+    assert "1.5s/req" in out
+    assert "concurrency 1" in out  # one host (cdn.example.org) → 1 worker used
+    # --yes verdict is included.
+    assert "--yes:" in out
+
+
+def test_pull_dry_run_uses_measured_compression_ratio(repo):
+    """When the manifest already has pulled files, the projected on-disk
+    estimate must use the measured ratio instead of the documented default."""
+    media_root = repo / "media"
+    media_root.mkdir(parents=True, exist_ok=True)
+    # A fake, already-pulled manifest entry: 2 MB original, 500 KB on disk → 0.25.
+    entry = media.ManifestEntry(
+        source="portal-y",
+        sourceRef="AX-1",
+        id="img-prior",
+        size="orig",
+        url="https://cdn.example.org/listings/img-prior.jpg",
+        sha256="sha256:deadbeef",
+        bytes=2_000_000,
+        contentType="image/jpeg",
+        etag=None,
+        lastModified=None,
+        fetchedAt="2026-12-01T00:00:00Z",
+        format="webp",
+        outputBytes=500_000,
+        outputSha256="sha256:cafe",
+        width=1024,
+        height=768,
+        status="fetched",
+    )
+    media.append_manifest(media_root, entry)
+
+    result = index.build(repo)
+    targets = media.plan_targets(result.path)
+    bodies, _ = _bodies_for_targets(targets)
+    transport = FakeTransport(bodies=bodies)
+    captured_log: list[str] = []
+    media.pull(
+        repo,
+        result.path,
+        PullOptions(per_host_seconds=0.0, dry_run=True),
+        transport=transport,
+        log=captured_log.append,
+    )
+    out = captured_log[0]
+    assert "measured ratio 0.25 from 1 cached" in out
+    assert "default ratio" not in out
+
+
+def test_pull_dry_run_revalidate_counts_separately(repo):
+    """With --revalidate, targets that would normally be skipped (prior entry +
+    file on disk + same URL) are planned as revalidates, not skips."""
+    result = index.build(repo)
+    targets = media.plan_targets(result.path)
+    bodies, _ = _bodies_for_targets(targets)
+    # First pass: actually pull so a manifest entry + file exist.
+    media.pull(
+        repo,
+        result.path,
+        PullOptions(per_host_seconds=0.0, yes=True),
+        transport=FakeTransport(bodies=bodies),
+    )
+    # Second pass: dry-run with --revalidate.
+    captured_log: list[str] = []
+    media.pull(
+        repo,
+        result.path,
+        PullOptions(per_host_seconds=0.0, dry_run=True, revalidate=True),
+        transport=FakeTransport(bodies=bodies),
+        log=captured_log.append,
+    )
+    out = captured_log[0]
+    assert "fetch 0" in out and "skip 0" in out and "revalidate 2" in out
+
+
 def test_pull_requires_yes_above_threshold(repo):
     result = index.build(repo)
     targets = media.plan_targets(result.path)
