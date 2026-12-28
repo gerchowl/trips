@@ -24,4 +24,4 @@ mis = "mis"
 
 [files]
 # Non-English inquiry templates (de/fr) are not spell-checked as English.
-extend-exclude = ["templates/inquiry-de.md", "templates/inquiry-fr.md"]
+extend-exclude = ["templates/inquiry-de.md", "templates/inquiry-fr.md", "CHANGELOG.md"]  # generated; commit hashes trip typos
