@@ -122,6 +122,17 @@ view (detail vs detail, search vs search; a listing's search vs its own detail
 is expected and not counted). Numeric strings compare as numbers; names, urls,
 addresses, `extra.*` and geo within 50 m are not counted.
 
+**Availability**: `trips index` expands the newest `detail` observation's
+`availability` block into an `availability (effective_id, night, status,
+arrival, seenAt, source, sourceRef, windowFrom, windowTo)` table, one row
+per observable night. Rule for effective records with more than one aliased
+listing: **the single newest `detail` lookup wins** — the other listings'
+availabilities are ignored for the matrix. Rationale: detail availability
+blocks from different channels disagree often (a listing can be blocked on
+one portal and free on another while the owner syncs calendars); taking the
+freshest truth beats merging them into noise. `trips calendar` reads this
+table; nights outside the window render as "no data".
+
 Linking: once a listing is confirmed to be a known place, add
 `{source, ref: sourceRef}` to that place's `aliases`. `trips dedup` proposes
 such links; it never writes them.

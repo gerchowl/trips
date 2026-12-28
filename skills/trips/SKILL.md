@@ -47,6 +47,17 @@ linked by the flake). Read `.trips/schemas/README.md` before writing records.
    season week). Table of candidates: total incl. fees, per-person, cancel
    deadline, walk minutes to lift / navette / bus (`trips walk`, see the
    map from `trips map`), parking, prior score. Recommend one, say why.
+
+   For **availability** / "what's free around date X" questions, use
+   `trips calendar --from <date> --to <date> [--free A..B] [--group-by guests
+   --guest-buckets 2-4,6-10]` (all `list` filters apply, plus `--min-guests`
+   / `--max-guests`, `--arrivals`, `--ascii`, `--no-color`, `--json`). Paste
+   its output in a code block when answering — the night-by-night matrix is
+   the point. `--free A..B` filters to records free on those core nights and
+   marks the columns with ▼; `--arrivals` highlights free nights where an
+   arrival is allowed. The trailing price column is the 7-night week price
+   for the first Saturday in the range (else `weekFrom`); pick another
+   check-in with `--price-checkin DATE`.
 6. **Book** — the user books. Then create the `stays/` record
    (`reservationStatus: confirmed`) and the deadline reminders.
 7. **Review** — after checkout, prompt for the review (1–5 per field + prose)

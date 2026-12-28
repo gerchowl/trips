@@ -123,6 +123,19 @@ CREATE TABLE prices (
 );
 CREATE INDEX prices_curve ON prices (effective_id, checkin);
 CREATE INDEX conflicts_id ON conflicts (id, field);
+CREATE TABLE availability (
+  effective_id TEXT NOT NULL,
+  night TEXT NOT NULL,            -- ISO date, 1 row per observable night
+  status TEXT NOT NULL,           -- blocked | free
+  arrival INTEGER NOT NULL,       -- 1 if the availability lookup lists `night` as a start date
+  seenAt TEXT NOT NULL,           -- the lookup this row came from
+  source TEXT NOT NULL,
+  sourceRef TEXT NOT NULL,
+  windowFrom TEXT NOT NULL,
+  windowTo TEXT NOT NULL,
+  PRIMARY KEY (effective_id, night)
+);
+CREATE INDEX availability_night ON availability (night);
 """
 
 
@@ -466,6 +479,59 @@ def availability_window(availability: Any) -> tuple[str | None, str | None]:
     return None, None
 
 
+def availability_rows(eid: str, listings: list[Listing]) -> list[tuple]:
+    """Night-by-night availability rows from the freshest `detail` observation.
+
+    Rule for multi-listing effective records: the single newest `detail`
+    lookup that carries an availability block wins; the other listings'
+    availabilities are ignored for the matrix (documented in
+    schemas/observation.md). Nights outside the window get no row (the
+    reader shows them as unknown).
+    """
+    picks = [li for li in listings if li.availability is not None]
+    if not picks:
+        return []
+    chosen_li = max(picks, key=lambda li: (li.availability.seen_at, li.source, li.ref))
+    cell = chosen_li.availability
+    av = cell.value if isinstance(cell.value, dict) else {}
+    start = _as_date(av.get("from"))
+    end = _as_date(av.get("to"))
+    if start is None or end is None or end < start:
+        return []
+    blocked: set[str] = set()
+    for raw in av.get("blocked") or []:
+        if isinstance(raw, str):
+            blocked.add(raw)
+    arrivals: set[str] = set()
+    starts = av.get("starts")
+    if isinstance(starts, list):
+        for entry in starts:
+            day = entry.get("date") if isinstance(entry, dict) else entry
+            if isinstance(day, str):
+                arrivals.add(day)
+    seen = cell.seen_at
+    rows = []
+    from_iso, to_iso = start.isoformat(), end.isoformat()
+    cursor = start
+    while cursor <= end:
+        iso = cursor.isoformat()
+        rows.append(
+            (
+                eid,
+                iso,
+                "blocked" if iso in blocked else "free",
+                1 if iso in arrivals else 0,
+                seen,
+                chosen_li.source,
+                chosen_li.ref,
+                from_iso,
+                to_iso,
+            )
+        )
+        cursor += timedelta(days=1)
+    return rows
+
+
 # ---------------------------------------------------------------- build
 
 
@@ -523,6 +589,7 @@ def build(
         "effective_fields": [],
         "conflicts": [],
         "prices": [],
+        "availability": [],
     }
     for key in sorted(listings):
         li = listings[key]
@@ -579,6 +646,9 @@ def build(
         if eid is not None:
             rows["prices"] += price_rows(eid, obs, tags)
     rows["prices"].sort(key=lambda r: tuple("" if v is None else str(v) for v in r))
+    for e in sorted(effective, key=lambda e: e.id):
+        rows["availability"] += availability_rows(e.id, e.listings)
+    rows["availability"].sort(key=lambda r: (r[0], r[1]))
     return rows
 
 

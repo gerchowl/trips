@@ -305,6 +305,7 @@ def summary(path: Path) -> dict[str, int]:
                 "effective",
                 "conflicts",
                 "prices",
+                "availability",
             )
         }
     finally:
