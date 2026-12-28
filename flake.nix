@@ -1,41 +1,244 @@
 {
   description = "trips — generic holiday-rental booking workflow (skill, schemas, templates, platform notes)";
 
+  # Downstream repos consume the shared toolchain as a flake INPUT, so updating
+  # the dev environment means bumping that input — it never overwrites your
+  # files. To update: `nix flake update vigos`.
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
+    # The shared vigOS toolchain (single source of truth).
+    # This scaffold deliberately FLOATS on the default branch so a fresh
+    # project works before its first pin. Once you depend on stability
+    # (especially the vigos.* home-manager module options), pin a release
+    # tag instead and bump deliberately:
+    #   vigos.url = "github:vig-os/devkit?ref=<tag>";
+    # Policy: https://github.com/vig-os/devkit/blob/main/docs/NIX.md
+    # "Home-manager modules - versioning & release policy".
+    vigos.url = "github:vig-os/devkit?ref=1.20.0";
+    # Follow vigos's pinned nixpkgs + flake-utils so your tools match the
+    # toolchain exactly (one resolved nixpkgs, no drift). If other flakes
+    # consume this project's `packages`, THEY choose the nixpkgs and drop the
+    # devkit inputs a package never reads — the stanza is in
+    # https://github.com/vig-os/devkit/blob/main/docs/MIGRATION.md
+    # ("Projects that ship packages to other flakes", #1832).
+    nixpkgs.follows = "vigos/nixpkgs";
+    flake-utils.follows = "vigos/flake-utils";
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
-    let
-      # Consumed by instance repos: `shellHook = trips.lib.shellHook;`
-      # Links the skill and this repo's files into the instance checkout.
-      shellHook = ''
+  outputs =
+    {
+      self,
+      vigos,
+      nixpkgs,
+      flake-utils,
+    }:
+    {
+      # Consumed by instance repos: `shellHook = trips.lib.shellHook;` links
+      # the skill into .claude/skills/trips and this repo into .trips/.
+      lib.shellHook = ''
         export TRIPS_HOME=${self}
         mkdir -p .claude/skills
         ln -sfn ${self}/skills/trips .claude/skills/trips
         ln -sfn ${self} .trips
       '';
-    in
-    {
-      lib = { inherit shellHook; };
     }
-    // flake-utils.lib.eachDefaultSystem (system:
+    // flake-utils.lib.eachDefaultSystem (
+      system:
       let
-        pkgs = import nixpkgs { inherit system; };
-        python = pkgs.python3.withPackages (ps: with ps; [ polars pyyaml rapidfuzz ]);
-        tools = with pkgs; [ python jq yq-go ripgrep curl ];
+        pkgs = import nixpkgs {
+          inherit system;
+          overlays = [ vigos.overlays.default ];
+          config.allowUnfree = true;
+        };
+
+        # ────────────────────────────────────────────────────────────────────
+        # Your project tools go here. This block is YOURS: a dev-environment
+        # update never overwrites it (scaffold-once / never-overwrite, the same
+        # guarantee as justfile.project and docker-compose.project.yaml).
+        #
+        #   extraPackages = pkgs: [
+        #     pkgs.postgresql_16
+        #     pkgs.ffmpeg
+        #   ];
+        # ────────────────────────────────────────────────────────────────────
+        extraPackages = pkgs: tools;
+
+        # Toolset instance repos put in their shell: `trips.packages.${system}.tools`.
+        python = pkgs.python3.withPackages (
+          ps: with ps; [
+            polars
+            pyyaml
+            rapidfuzz
+          ]
+        );
+        tools = [
+          python
+          pkgs.jq
+          pkgs.yq-go
+          pkgs.ripgrep
+          pkgs.curl
+        ];
+
+        # Devkit knobs read from .vig-os (#1224, #1432, #1431, #1282, #1633): the
+        # flake-generated pre-commit hooks — the branch guard and the
+        # commit-message validator — follow the workspace manifest, mirroring
+        # the scaffolded .pre-commit-config.yaml renders (#1434). Managed
+        # block; leave it.
+        vigOsValue =
+          key:
+          let
+            vigOsPath = self + "/.vig-os";
+            declared = builtins.filter (l: nixpkgs.lib.hasPrefix "${key}=" l) (
+              nixpkgs.lib.splitString "\n" (builtins.readFile vigOsPath)
+            );
+          in
+          if !builtins.pathExists vigOsPath || declared == [ ] then
+            ""
+          else
+            nixpkgs.lib.removePrefix "${key}=" (builtins.head declared);
+
+        # A comma-separated manifest list -> a Nix list, or null when the key
+        # is absent/blank (= "keep the devkit default"). Whitespace around
+        # entries is trimmed and empty entries dropped, matching how
+        # init-workspace.sh resolves the same keys; validation (charset,
+        # non-empty) lives in mkProjectShell, which fails eval loudly on a bad
+        # value.
+        vigOsList =
+          key:
+          let
+            entries = builtins.filter (t: t != "") (
+              map (t: nixpkgs.lib.trim t) (nixpkgs.lib.splitString "," (vigOsValue key))
+            );
+          in
+          if entries == [ ] then null else entries;
+
+        # Workflow model (#1224): a `trunk` workspace drops the dev-branch
+        # clause. `gitflow` (the default) and an absent/blank value are inert.
+        workflow = if vigOsValue "DEVKIT_WORKFLOW" == "trunk" then "trunk" else "gitflow";
+
+        # Branch-type set (#1432): DEVKIT_BRANCH_TYPES replaces the
+        # issue-numbered alternation of the branch guard.
+        branchTypes = vigOsList "DEVKIT_BRANCH_TYPES";
+
+        # Approved commit types (#1431): DEVKIT_COMMIT_TYPES replaces the
+        # validate-commit-msg `--types` list, so the local hook agrees with
+        # CI's validate-commit-range (#1434).
+        commitTypes = vigOsList "DEVKIT_COMMIT_TYPES";
+
+        # Refs policy (#1282): DEVKIT_REFS_POLICY steers whether a commit needs
+        # a `Refs: #N` line — chore-optional (default) | optional | required.
+        # Absent/blank forwards null (= the default); an unknown literal fails
+        # eval loudly in mkProjectShell (#1434).
+        refsPolicy =
+          let
+            raw = nixpkgs.lib.trim (vigOsValue "DEVKIT_REFS_POLICY");
+          in
+          if raw == "" then null else raw;
+
+        # Refs-optional types (#1633): DEVKIT_REFS_OPTIONAL_TYPES names the
+        # commit types that may omit `Refs:` and WINS over DEVKIT_REFS_POLICY.
+        # Absent/blank forwards null (= the policy decides); a value outside
+        # the approved types fails eval loudly in mkProjectShell.
+        refsOptionalTypes = vigOsList "DEVKIT_REFS_OPTIONAL_TYPES";
       in
       {
-        # Toolset an instance shell should include.
-        packages.tools = pkgs.buildEnv { name = "trips-tools"; paths = tools; };
-
-        devShells.default = pkgs.mkShell {
-          name = "trips";
-          packages = tools;
-          shellHook = ''
-            git config core.hooksPath .githooks
-          '';
+        packages.tools = pkgs.buildEnv {
+          name = "trips-tools";
+          paths = tools;
         };
-      });
+
+        # The dev shell = the shared vigOS toolchain + your extras.
+        # `direnv allow` (via .envrc) or `nix develop` enters it.
+        devShells.default = vigos.lib.mkProjectShell (
+          {
+            inherit pkgs;
+            modules = nixpkgs.lib.optional (builtins.elem "docs" (
+              nixpkgs.lib.splitString " " (
+                builtins.replaceStrings [ "\"" "'" ] [ "" "" ] (vigOsValue "DEVKIT_MODULES")
+              )
+            )) "docs";
+            extraPackages = extraPackages pkgs;
+
+            # This repo is PUBLIC: refuse emails, phone numbers, IBANs (CLAUDE.md).
+            hooks = {
+              check-no-pii = {
+                enable = true;
+                name = "check-no-pii (public repo)";
+                entry = "./scripts/check-no-pii.sh --staged";
+                language = "system";
+                pass_filenames = false;
+                always_run = true;
+              };
+            };
+
+            # Agent CLI is machine-level by default. Opting in shadows any
+            # system claude wrapper (including its credentials/channel setup).
+            # withAgentCli = true;
+
+            # Opt-in: let the flake GENERATE .pre-commit-config.yaml from the
+            # shared base hook set instead of hand-managing the scaffolded
+            # YAML — toggle base hooks, add per-hook/global excludes, or add
+            # fully custom hooks; hook updates then flow with `nix flake
+            # update vigos`, and your customization lives HERE (preserved).
+            # Contract + migration steps:
+            # https://github.com/vig-os/devkit/blob/main/docs/MIGRATION.md ("Customizing
+            # pre-commit hooks from the project flake"). Uncomment to opt in, then
+            # delete .pre-commit-config.yaml (the generated config refuses to
+            # overwrite an existing file). The generated store symlink is ignored
+            # automatically on (re)scaffold (#1092); add durable root ignores you
+            # own to .gitignore.project.
+            #
+            #   hooks = {
+            #     typos.enable = false;                    # toggle a base hook
+            #     detect-private-keys.excludes = [ "worker/src/index\\.ts" ];
+            #     my-data-check = {                        # fully custom hook
+            #       enable = true;
+            #       entry = "./scripts/check-dat.sh";
+            #       files = "\\.dat$";
+            #       language = "system";
+            #     };
+            #   };
+            #   hooksExcludes = [ "^data/stopping/" "\\.dat$" ]; # global excludes
+          }
+          # Forwarded only when the resolved devkit accepts it (#1249): the vigos
+          # input floats to main, which may predate the argument; older builders
+          # then fall back to their gitflow default instead of failing eval.
+          // nixpkgs.lib.optionalAttrs (builtins.functionArgs vigos.lib.mkProjectShell ? workflow) {
+            # Branch guard follows the workspace workflow model (#1224).
+            inherit workflow;
+          }
+          // nixpkgs.lib.optionalAttrs (builtins.functionArgs vigos.lib.mkProjectShell ? branchTypes) {
+            # Branch guard follows the workspace branch-type set (#1432).
+            inherit branchTypes;
+          }
+          // nixpkgs.lib.optionalAttrs (builtins.functionArgs vigos.lib.mkProjectShell ? commitTypes) {
+            # validate-commit-msg follows the workspace commit-type set (#1431).
+            inherit commitTypes;
+          }
+          // nixpkgs.lib.optionalAttrs (builtins.functionArgs vigos.lib.mkProjectShell ? refsPolicy) {
+            # validate-commit-msg follows the workspace Refs policy (#1282).
+            inherit refsPolicy;
+          }
+          // nixpkgs.lib.optionalAttrs (builtins.functionArgs vigos.lib.mkProjectShell ? refsOptionalTypes) {
+            # validate-commit-msg follows the workspace exempt set (#1633).
+            inherit refsOptionalTypes;
+          }
+        );
+
+        # Opt-in local dev services (#795): a daemonless process-compose stack
+        # (Postgres, SeaweedFS/S3, Redis, …) with service versions from the
+        # pinned vigos nixpkgs — no Docker/Podman daemon, no extra flake
+        # inputs. Uncomment, then `nix run .#services` (or enable the
+        # `services` recipe in justfile.project); service state lands in
+        # ./data — add it to .gitignore.
+        #
+        #   packages.services = vigos.lib.mkProjectServices {
+        #     inherit pkgs;
+        #     modules = [ { services.postgres."db".enable = true; } ];
+        #   };
+
+        # Future (upstream, opt-in): vigos may expose modular language shells —
+        # e.g. `vigos.devShells.${system}.{cpp,geant4,dataAnalysis}` — that you
+        # select without changing this scaffold. Out of scope today.
+      }
+    );
 }
