@@ -57,6 +57,7 @@ Quote:
 | `fields` | yes | listing facts, normalized by the adapter to place-schema names where they exist (`beds`, `bedrooms`, `maxGuests`, `pets`, `parking`, `geo` or `coordinates`, …) |
 | `availability` | no | object or list, adapter-defined shape |
 | `prices` | no | list or object; always say what `includes`; entry forms below |
+| `fields.images` | no | gallery: `[{id, main, aspect, url, sizes: {lg, md, sm}}]` — see "Images" |
 | `raw_hash` | no | hash of the raw payload, to spot upstream changes |
 | `hash` | computed | `sha256` over the observed content: normalized `fields` + `availability` + `prices` (not `seenAt`, not the raw payload) |
 
@@ -142,3 +143,40 @@ table; nights outside the window render as "no data".
 Linking: once a listing is confirmed to be a known place, add
 `{source, ref: sourceRef}` to that place's `aliases`. `trips dedup` proposes
 such links; it never writes them.
+
+## Images
+
+Adapters that can expose a listing's gallery include it under `fields.images`:
+
+```json
+"images": [
+  {"id": "98382b35-7e28-45ed-8ffa-f6d4e14a95ae",
+   "main": true,
+   "aspect": "120:79",
+   "url": "https://cdn.example.org/i/98382b35-7e28-45ed-8ffa-f6d4e14a95ae.jpg",
+   "sizes": {
+     "lg": "https://cdn.example.org/i/98382b35-7e28-45ed-8ffa-f6d4e14a95ae-1200px.jpg",
+     "md": "https://cdn.example.org/i/98382b35-7e28-45ed-8ffa-f6d4e14a95ae-800px.jpg",
+     "sm": "https://cdn.example.org/i/98382b35-7e28-45ed-8ffa-f6d4e14a95ae-400px.jpg"}}
+]
+```
+
+- `id` is stable per photo (the CDN's UUID when it offers one; else
+  `sha256(url)[:16]` with `idFrom: url-hash`). Must not depend on query
+  strings — those rotate.
+- `main` marks the gallery's hero image.
+- `aspect` is `w:h` as integers if the source reports it.
+- `url` is the original; `sizes` are pre-computed variants.
+- Gallery order counts: `images` is part of the observation hash, so a
+  reorder registers as a new observation.
+
+Effective fold: `images` behaves like any other field. The newest observation
+that **carried** images wins (a later observation that lacks the field does
+not clear it — see `fold_listings` in `src/trips/views.py`). `trips media
+pull` reads `effective_fields.images` and downloads files to a local,
+gitignored tree (`media/<source>/<sourceRef>/<id>-<size>.<ext>`).
+
+Copyright: photos belong to the agency or owner. The local cache is for
+personal use only; never commit (not even to a private repo), never upload
+into a shared or public artifact. An artifact may hotlink the remote URLs
+but must never host the bytes.

@@ -8,6 +8,9 @@ requires-python = ">=3.11"
 dependencies = [
   "pyyaml>=6",
   "rapidfuzz>=3",
+  # trips media pull: WebP encoder (always), AVIF encoder (native since
+  # Pillow 11.3). JPEG goes through mozjpeg's `cjpeg` binary, not a wheel.
+  "pillow>=11",
 ]
 
 [project.scripts]

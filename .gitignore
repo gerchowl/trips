@@ -218,6 +218,9 @@ __pycache__/
 # trips index (derived, rebuilt by `trips index`)
 .trips-index.sqlite
 .trips-index.*.tmp
+# trips media cache (local, private; images are the agencies'/owners' copyright
+# — never commit, not even in a private repo). `trips media pull` writes here.
+media/
 
 # flake-hooks opt-in (#1092): the generated .pre-commit-config.yaml is a
 # /nix/store symlink — never commit it.

@@ -68,6 +68,12 @@
             polars
             pyyaml
             rapidfuzz
+            # Pillow ≥ 11.3 has native AVIF support plus the WebP encoder; pinned
+            # here (via the pinned nixpkgs follow) so `trips media pull` output
+            # is reproducible across machines. Tests use the WebP path and pass
+            # on any Pillow ≥ 11.
+            pillow
+            pytest
           ]
         );
         # The `trips` CLI (observation log, index, dedup), tests run at build.
@@ -90,8 +96,18 @@
           dependencies = with pkgs.python3Packages; [
             pyyaml
             rapidfuzz
+            pillow
           ];
           nativeCheckInputs = [ pkgs.python3Packages.pytestCheckHook ];
+          # mozjpeg's `cjpeg` is called as a subprocess when `trips media pull`
+          # runs with --format jpeg; it is not needed for the CLI itself or its
+          # tests (the WebP encoder from Pillow covers the test path).
+          makeWrapperArgs = [
+            "--prefix"
+            "PATH"
+            ":"
+            "${pkgs.lib.makeBinPath [ pkgs.mozjpeg ]}"
+          ];
           meta.mainProgram = "trips";
         };
 
@@ -102,6 +118,9 @@
           pkgs.yq-go
           pkgs.ripgrep
           pkgs.curl
+          # Encoder for `trips media pull --format jpeg` (mozjpeg's `cjpeg`).
+          # WebP/AVIF go through Pillow, no separate binary needed.
+          pkgs.mozjpeg
         ];
 
         # Devkit knobs read from .vig-os (#1224, #1432, #1431, #1282, #1633): the
