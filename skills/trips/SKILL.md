@@ -76,3 +76,30 @@ linked by the flake). Read `.trips/schemas/README.md` before writing records.
 
 Keep every timestamp: whether inquiry tracking is worth its schema is decided
 from this log after the first real bookings (trips#1).
+
+## Images (`trips media pull` / `media status`)
+
+Adapters that can expose a gallery populate `fields.images` on observations
+(schema: `.trips/schemas/observation.md`). `trips media pull` downloads the
+originals and re-encodes them to WebP by default, into a **gitignored**
+`media/<source>/<sourceRef>/<id>-<size>.<ext>` tree, with a
+`media/manifest.jsonl` that records the original `sha256` for change
+detection.
+
+- Default: `--size orig --format webp --quality 82`. Also `--format avif`
+  (Pillow native) or `--format jpeg` (mozjpeg's `cjpeg`).
+- Incremental: a second run downloads nothing. `--revalidate` sends
+  `If-None-Match` / `If-Modified-Since`. A changed original `sha256` logs
+  as `replaced`.
+- Polite: per-host spacing ≥ 1.5 s, concurrency ≤ 4, sources with
+  `automation: never` are refused before any request.
+- `--dry-run` prints a HEAD-based size estimate. Above 500 MB, the real
+  pull refuses without `--yes` (override with `--yes-threshold MB`).
+- Narrow with `--only <effective-id>`, `--main-only`, `--max-files N`.
+- `trips media status` reports counts (pulled, missing, replaced) and
+  bytes on disk.
+
+Copyright: photos belong to the agency/owner. The local cache is for
+personal use only; never commit, never upload to a shared or public
+artifact. An artifact may hotlink the remote URLs but must never host
+the bytes.

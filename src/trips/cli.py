@@ -7,7 +7,17 @@ import json
 import sys
 from pathlib import Path
 
-from . import __version__, cli_calendar, cli_geo, cli_views, dedup, index, observations, packing
+from . import (
+    __version__,
+    cli_calendar,
+    cli_geo,
+    cli_views,
+    dedup,
+    index,
+    media,
+    observations,
+    packing,
+)
 from .records import RecordError
 
 
@@ -91,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     cli_geo.register(sub)
     cli_views.register(sub)
     cli_calendar.register(sub)
+    media.register(sub)
     return parser
 
 
