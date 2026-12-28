@@ -12,6 +12,9 @@ inputs.trips.url = "github:gerchowl/trips";
 # devShell: shellHook = trips.lib.shellHook;   packages = [ trips.packages.${system}.tools ];
 ```
 
+Pin a release with `github:gerchowl/trips/v0.1.0` (tags come from
+release-please); bump with `nix flake update trips`.
+
 The shell hook links the skill into `.claude/skills/trips` and this repo into
 `.trips/`. Iterate locally with
 `use flake . --override-input trips path:$HOME/Projects/trips` in `.envrc`.
