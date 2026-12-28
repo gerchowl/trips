@@ -40,7 +40,8 @@ linked by the flake). Read `.trips/schemas/README.md` before writing records.
    (with what it includes), `depositDue`, `freeCancelBy`; append a timestamped
    log line. Flag deadlines within 7 days.
 5. **Compare** — table of candidates: total incl. fees, per-person, cancel
-   deadline, lift walk, prior score. Recommend one, say why.
+   deadline, walk minutes to lift / navette / bus (`trips walk`, see the
+   map from `trips map`), parking, prior score. Recommend one, say why.
 6. **Book** — the user books. Then create the `stays/` record
    (`reservationStatus: confirmed`) and the deadline reminders.
 7. **Review** — after checkout, prompt for the review (1–5 per field + prose)

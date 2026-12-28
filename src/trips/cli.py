@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import __version__, dedup, index, observations
+from . import __version__, cli_geo, dedup, index, observations
 from .records import RecordError
 
 
@@ -86,6 +86,8 @@ def build_parser() -> argparse.ArgumentParser:
     dd.add_argument("--max-distance", type=float, default=dedup.DEFAULT_MAX_DISTANCE_M)
     dd.add_argument("--min-score", type=float, default=dedup.DEFAULT_MIN_SCORE)
     dd.set_defaults(func=_cmd_dedup)
+
+    cli_geo.register(sub)
     return parser
 
 

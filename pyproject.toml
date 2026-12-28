@@ -32,3 +32,7 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# The embedded Leaflet page is JavaScript inside a Python string.
+"src/trips/map.py" = ["E501"]
