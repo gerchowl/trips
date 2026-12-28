@@ -52,7 +52,18 @@ def test_seen_at_normalized_to_utc_z():
 
 
 @pytest.mark.parametrize(
-    "seen", ["20261201T100000+0100", "2026-12-01T10:00:00", "2026-12-01", 1733043600, None]
+    "seen",
+    [
+        "20261201T100000+0100",
+        "2026-12-01T10:00:00",
+        "2026-12-01",
+        1733043600,
+        None,
+        "2026-13-01T10:00:00Z",  # month 13
+        "2026-12-01T10:00:00+24:00",
+        "2026-12-01T10:00:00+25:00",
+        "\uff12\uff10\uff12\uff16-12-01T10:00:00Z",  # fullwidth digits
+    ],
 )
 def test_seen_at_basic_naive_or_non_string_rejected(seen):
     with pytest.raises(RecordError):
@@ -216,3 +227,107 @@ def test_all_counts_mismatching_at_same_spot_rejected():
     a = _unit("a", "s1", "Chalet Alpha", (46.0, 7.0), (2, 1, 2))
     b = _unit("b", "s2", "Chalet Alpha", (46.0, 7.0), (10, 5, 12))
     assert score_pair(a, b) is None
+
+
+# --- review round 2 ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x85"])
+def test_unicode_line_separators_round_trip_and_dedupe(tmp_path, sep):
+    item = _obs(name="Chalet", desc=f"a{sep}b")
+    assert observations.add(tmp_path, "p", [item]) == (1, 0)
+    log = observations.log_path(tmp_path, "p")
+    assert log.read_bytes().count(b"\n") == 1
+    (back,) = observations.read_log(log)
+    assert back["fields"]["desc"] == f"a{sep}b"
+    assert observations.add(tmp_path, "p", [item]) == (0, 1)
+
+
+def test_invalid_utf8_log_line_named_and_skipped(tmp_path):
+    observations.add(tmp_path, "p", [_obs(name="A")])
+    log = observations.log_path(tmp_path, "p")
+    log.write_bytes(log.read_bytes() + b'{"x": "\xff"}\n')
+    result = index.build(tmp_path)
+    assert index.summary(result.path)["observations"] == 1
+    assert any("p.jsonl:2" in p for p in result.problems)
+    assert observations.add(tmp_path, "p", [_obs(seen="2026-12-02T10:00:00Z")]) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    "body, kept",
+    [
+        ("tags: !!set {a: null, b: null}\n", True),  # set → sorted list
+        ("blob: !!binary aGVsbG8=\n", False),  # bytes rejected
+        ("price: .nan\n", False),
+    ],
+)
+def test_non_json_yaml_types(tmp_path, body, kept):
+    _place(tmp_path, "odd.md", f"---\nname: Odd\n{body}---\n")
+    result = index.build(tmp_path)  # never raises
+    assert index.summary(result.path)["places"] == (1 if kept else 0)
+    if not kept:
+        assert any("destinations/testville/places/odd.md" in p for p in result.problems)
+    units = dedup.load_units(result)  # dedup survives too
+    assert len(units) == (1 if kept else 0)
+
+
+def test_invalid_utf8_place_file_named(tmp_path):
+    _place(tmp_path, "ok.md", "---\nname: Ok\n---\n")
+    path = tmp_path / "destinations/testville/places/latin1.md"
+    path.write_bytes("---\nname: Ch\xe2let\n---\n".encode("latin-1"))
+    result = index.build(tmp_path)
+    assert any("latin1.md" in p for p in result.problems)
+
+
+def test_cli_rejects_invalid_seen_at_without_traceback(tmp_path, capsys):
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps(_obs(seen="2026-13-01T10:00:00Z")))
+    assert main(["--root", str(tmp_path), "obs", "add", "p", str(bad)]) == 1
+    assert "rejected" in capsys.readouterr().err
+
+
+# --- views ---------------------------------------------------------------------
+
+
+def test_view_defaults_to_detail_and_is_validated():
+    assert observations.validate(_obs(), "p")["view"] == "detail"
+    with pytest.raises(RecordError):
+        observations.validate({**_obs(), "view": "peek"}, "p")
+
+
+def test_search_and_detail_never_compare_as_changed(tmp_path):
+    observations.add(tmp_path, "p", [{**_obs(name="Chalet A"), "view": "search"}])
+    detail = observations.validate({**_obs(name="Chalet A", beds=6), "view": "detail"}, "p")
+    assert observations.changed(tmp_path, detail)  # no detail logged yet: new
+    observations.add(tmp_path, "p", [{**_obs(name="Chalet A", beds=6), "view": "detail"}])
+    search_again = observations.validate(
+        {**_obs(seen="2026-12-02T10:00:00Z", name="Chalet A"), "view": "search"}, "p"
+    )
+    assert not observations.changed(tmp_path, search_again)  # compared with search only
+    assert observations.latest(tmp_path, "p", "x", "search")["fields"] == {"name": "Chalet A"}
+
+
+def test_price_only_change_on_quote_flips_changed(tmp_path):
+    def quote(seen, amount):
+        return {
+            **_obs(seen=seen),
+            "view": "quote",
+            "prices": [
+                {"period": ["2027-02-13", "2027-02-20"], "amount": amount, "currency": "CHF"}
+            ],
+        }
+
+    observations.add(tmp_path, "p", [quote(SEEN, 1800)])
+    same = observations.validate(quote("2026-12-02T10:00:00Z", 1800), "p")
+    higher = observations.validate(quote("2026-12-02T10:00:00Z", 1950), "p")
+    assert not observations.changed(tmp_path, same)
+    assert observations.changed(tmp_path, higher)
+
+
+def test_quotes_do_not_supply_identity_to_dedup(tmp_path):
+    observations.add(tmp_path, "p", [{**_obs(name="Chalet A"), "view": "detail"}])
+    observations.add(
+        tmp_path, "p", [{**_obs(seen="2026-12-05T10:00:00Z"), "view": "quote", "prices": []}]
+    )
+    (unit,) = dedup.load_units(index.build(tmp_path))
+    assert unit.name == "Chalet A"

@@ -42,6 +42,23 @@ MUST_CATCH = [
     "see https://example.org/x  call 079 123 45 67",
     "someone@example.org or 079 123 45 67",
     "noreply@github.com, also 0791234567",
+    "Zimmer 3 079 123 45 67",
+    "ref1 079 123 45 67",
+    "079\u00a0123\u00a045\u00a067",  # no-break spaces
+    "079\u202f123\u202f45\u202f67",  # narrow no-break spaces
+    "079\u2007123 45 67",  # figure space
+    "079\u2013123\u201345\u201367",  # en dashes
+    "\uff10\uff17\uff19 \uff11\uff12\uff13 \uff14\uff15 \uff16\uff17",  # fullwidth
+    "\u0660\u0667\u0669\u0661\u0662\u0663\u0664\u0665\u0666\u0667",  # Arabic-Indic
+    "+41.79.123.45.67",
+    '{"phone":"0791234567"}',
+    "[call](tel:+41791234567)",
+    "Tel:0791234567",
+    "iban: CH93-0076-2011-6238-5295-7",
+    "bob@noreplyfoo.ch",
+    "bob@example.org.evil.ch",
+    "alic\u00e9@gmail.com",
+    "mailto:bob@gmx.ch",
 ]
 
 MUST_ALLOW = [
@@ -62,6 +79,14 @@ MUST_ALLOW = [
     "41898282+github-actions[bot]@users.noreply.github.com",
     "postalCode: 3961, week 2027-W07",
     "version 0.13.4 and 1.20.0",
+    "1.0.0-rc.1",
+    "20261201T100000Z",
+    "lon: 7.0791234567",  # decimal fraction, not a number start
+    "coordinates: [46.2291712, 7.3456789]",
+    "CHF 1'814.50",
+    "noreply@example.org",
+    "no-reply@agency-mail.ch",
+    "41898282+github-actions[bot]@users.noreply.github.com",
 ]
 
 
@@ -80,7 +105,8 @@ def test_allowlist_is_per_match():
     assert hits == [("email", "private@gmail.com")]
 
 
-def test_lock_files_and_own_tests_excluded():
-    assert pii.EXCLUDE.search("uv.lock") and pii.EXCLUDE.search("flake.lock")
-    assert pii.EXCLUDE.search("tests/test_pii.py")
-    assert not pii.EXCLUDE.search("schemas/place.md")
+def test_only_known_lock_files_and_own_tests_excluded():
+    for path in ("uv.lock", "flake.lock", "package-lock.json", "sub/uv.lock", "tests/test_pii.py"):
+        assert pii.EXCLUDE.search(path), path
+    for path in ("schemas/place.md", "contacts.lock", "notes/booking.lock"):
+        assert not pii.EXCLUDE.search(path), path

@@ -19,7 +19,9 @@ EARTH_RADIUS_M = 6_371_008.8
 
 # Extended ISO 8601 only: 2026-12-01T10:00[:00[.ffffff]](Z|±hh:mm)
 _ISO_EXTENDED = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})$"
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,6})?)?"
+    r"(?:Z|[+-][0-9]{2}:[0-9]{2})$",
+    re.ASCII,
 )
 
 PARKING_KINDS = {
@@ -66,7 +68,12 @@ def normalize(value: Any) -> Any:
         return int(value) if value.is_integer() else value
     if isinstance(value, datetime | date):
         return value.isoformat()
-    return value
+    if isinstance(value, set | frozenset):  # YAML !!set
+        items = [normalize(v) for v in value]
+        return sorted(items, key=lambda v: json.dumps(v, sort_keys=True, ensure_ascii=False))
+    if value is None or isinstance(value, int | str):
+        return value
+    raise RecordError(f"unsupported value type {type(value).__name__} (e.g. YAML !!binary)")
 
 
 def canonical_json(value: Any) -> str:
@@ -84,14 +91,22 @@ def fields_hash(fields: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(canonical_json(fields).encode()).hexdigest()
 
 
+def content_hash(fields: dict[str, Any], availability: Any = None, prices: Any = None) -> str:
+    """Hash of what was observed: normalized fields + availability + prices
+    (not seenAt, not the raw payload)."""
+    content = {"fields": fields, "availability": availability, "prices": prices}
+    return "sha256:" + hashlib.sha256(canonical_json(content).encode()).hexdigest()
+
+
 def parse_seen_at(value: Any, key: str = "seenAt") -> datetime:
     """Extended ISO 8601 with an explicit offset → aware datetime."""
+    hint = f"{key} must be extended ISO 8601 with offset, e.g. 2026-12-01T10:00:00+01:00"
     if not isinstance(value, str) or not _ISO_EXTENDED.match(value):
-        raise RecordError(
-            f"{key} must be extended ISO 8601 with offset, e.g. 2026-12-01T10:00:00+01:00: "
-            f"{value!r}"
-        )
-    return datetime.fromisoformat(value)
+        raise RecordError(f"{hint}: {value!r}")
+    try:
+        return datetime.fromisoformat(value)  # rejects month 13, +24:00, ...
+    except ValueError as exc:
+        raise RecordError(f"{hint}: {value!r} ({exc})") from exc
 
 
 def to_utc_z(moment: datetime) -> str:
@@ -108,7 +123,7 @@ def normalize_seen_at(value: Any) -> str:
 def read_frontmatter(path: Path) -> dict[str, Any] | None:
     """YAML frontmatter of a Markdown file; None if it has none.
 
-    Raises RecordError (naming the file) on YAML errors.
+    Raises RecordError on YAML errors (the caller names the file).
     """
     text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
     if not text.startswith("---\n"):
@@ -119,7 +134,7 @@ def read_frontmatter(path: Path) -> dict[str, Any] | None:
     try:
         data = yaml.safe_load(text[4:end])
     except yaml.YAMLError as exc:
-        raise RecordError(f"{path}: invalid YAML frontmatter: {exc}") from exc
+        raise RecordError(f"invalid YAML frontmatter: {exc}") from exc
     return data if isinstance(data, dict) else None
 
 

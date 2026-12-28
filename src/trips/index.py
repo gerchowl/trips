@@ -15,12 +15,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .observations import iter_log
+from .observations import iter_log, view_of
 from .records import (
     SLUG_RE,
     RecordError,
     canonical_json,
-    fields_hash,
+    content_hash,
     first_present,
     geo_of,
     int_or_none,
@@ -59,6 +59,7 @@ CREATE TABLE aliases (
 CREATE TABLE observations (
   source TEXT NOT NULL,
   sourceRef TEXT NOT NULL,
+  view TEXT NOT NULL,             -- search | detail | quote
   seenAt TEXT NOT NULL,           -- UTC, ...Z, sortable
   hash TEXT NOT NULL,
   name TEXT,
@@ -74,7 +75,7 @@ CREATE TABLE observations (
   line INTEGER NOT NULL,
   PRIMARY KEY (file, line)
 );
-CREATE INDEX observations_ref ON observations (source, sourceRef, seenAt);
+CREATE INDEX observations_ref ON observations (source, sourceRef, view, seenAt);
 """
 
 
@@ -87,10 +88,10 @@ class BuildResult:
 def _place_row(root: Path, path: Path) -> tuple[tuple, list[dict[str, Any]]]:
     fm = read_frontmatter(path)
     if fm is None:
-        raise RecordError(f"{path.relative_to(root)}: no frontmatter")
+        raise RecordError("no frontmatter")
     slug = str(fm.get("slug") or path.stem)
     if not SLUG_RE.match(slug):
-        raise RecordError(f"{path.relative_to(root)}: slug is not a slug: {slug!r}")
+        raise RecordError(f"slug is not a slug: {slug!r}")
     parking = normalize_parking(fm.get("parking"))
     geo = geo_of(fm)
     address = fm.get("address") if isinstance(fm.get("address"), dict) else {}
@@ -112,7 +113,7 @@ def _place_row(root: Path, path: Path) -> tuple[tuple, list[dict[str, Any]]]:
     )
     aliases = fm.get("aliases") or []
     if not isinstance(aliases, list):
-        raise RecordError(f"{path.relative_to(root)}: aliases must be a list")
+        raise RecordError("aliases must be a list")
     return row, aliases
 
 
@@ -120,10 +121,11 @@ def _place_rows(root: Path, problems: list[str]) -> tuple[list[tuple], list[tupl
     places: dict[str, tuple] = {}
     aliases: dict[tuple[str, str], tuple] = {}
     for path in sorted(root.glob("destinations/*/places/*.md")):
+        rel = path.relative_to(root).as_posix()
         try:
             row, raw_aliases = _place_row(root, path)
-        except (RecordError, UnicodeDecodeError, ValueError) as exc:
-            problems.append(f"skipped {exc}")
+        except (RecordError, UnicodeDecodeError, ValueError, TypeError) as exc:
+            problems.append(f"skipped {rel}: {exc}")
             continue
         slug = row[0]
         if slug in places:
@@ -160,8 +162,10 @@ def _observation_rows(root: Path, problems: list[str]) -> list[tuple]:
                     (
                         str(obs["source"]),
                         str(obs["sourceRef"]),
+                        view_of(obs),
                         normalize_seen_at(obs["seenAt"]),
-                        obs.get("hash") or fields_hash(fields),
+                        obs.get("hash")
+                        or content_hash(fields, obs.get("availability"), obs.get("prices")),
                         name_of(fields),
                         geo[0] if geo else None,
                         geo[1] if geo else None,
@@ -175,7 +179,7 @@ def _observation_rows(root: Path, problems: list[str]) -> list[tuple]:
                         line_no,
                     )
                 )
-            except (KeyError, RecordError, ValueError) as exc:
+            except (KeyError, RecordError, ValueError, TypeError) as exc:
                 problems.append(f"{rel}:{line_no}: skipped ({exc})")
     return rows
 
@@ -201,7 +205,7 @@ def build(root: Path, strict: bool = False) -> BuildResult:
             con.executescript(SCHEMA)
             con.executemany(f"INSERT INTO places VALUES ({','.join('?' * 14)})", places)
             con.executemany("INSERT INTO aliases VALUES (?,?,?,?)", aliases)
-            con.executemany(f"INSERT INTO observations VALUES ({','.join('?' * 15)})", observations)
+            con.executemany(f"INSERT INTO observations VALUES ({','.join('?' * 16)})", observations)
             con.commit()
         finally:
             con.close()

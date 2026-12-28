@@ -67,19 +67,22 @@ def load_units(index_path) -> list[Unit]:
                 "SELECT slug, name, lat, lon, beds, bedrooms, maxGuests FROM places ORDER BY slug"
             )
         ]
-        latest = con.execute(
+        # Identity facts come from detail or search views (quotes carry prices,
+        # not names/coordinates): per listing, prefer detail, then the latest.
+        rows = con.execute(
             """
-            SELECT source, sourceRef, name, lat, lon, beds, bedrooms, maxGuests
-            FROM observations o
-            WHERE seenAt = (SELECT max(seenAt) FROM observations
-                            WHERE source = o.source AND sourceRef = o.sourceRef)
-            GROUP BY source, sourceRef
-            ORDER BY source, sourceRef
+            SELECT source, sourceRef, view, seenAt, name, lat, lon, beds, bedrooms, maxGuests
+            FROM observations WHERE view != 'quote'
+            ORDER BY source, sourceRef, view = 'detail', seenAt
             """
-        )
-        for source, ref, name, lat, lon, beds, bedrooms, guests in latest:
+        ).fetchall()
+        best: dict[tuple[str, str], tuple] = {}
+        for row in rows:
+            best[(row[0], row[1])] = row  # ascending order: the last one wins
+        for (source, ref), row in sorted(best.items()):
             if (source, ref) in aliased:
                 continue
+            _, _, _, _, name, lat, lon, beds, bedrooms, guests = row
             units.append(
                 Unit(
                     "listing",

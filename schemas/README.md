@@ -45,9 +45,10 @@ and `false` to `{spaces: 0, kind: none}`. Unknown keys or kinds are rejected.
 
 - Observation `seenAt` must be extended ISO 8601 with an offset; it is stored
   normalized to UTC (`2026-12-01T09:00:00Z`) and compared as an instant.
-- The observation `hash` covers `fields` after normalization: NFC-trimmed
-  strings, integral floats as ints (`6.0` = `6`), nulls dropped, keys sorted.
-  NaN/infinity are rejected.
+- The observation `hash` covers the observed content (`fields`, `availability`,
+  `prices`) after normalization: NFC-trimmed strings, integral floats as ints
+  (`6.0` = `6`), nulls dropped, keys sorted, YAML sets as sorted lists.
+  NaN/infinity and binary values are rejected.
 
 ## Tooling
 
@@ -62,5 +63,5 @@ In an instance repo shell (`trips` on PATH from this flake):
   instead of skipping it with a warning
 
 Python helpers for adapters and the watch: `trips.observations.latest(root,
-source, sourceRef)` and `changed(root, obs)` (fields hash differs from the
-latest logged observation).
+source, sourceRef, view="detail")` and `changed(root, obs)` (content hash
+differs from the latest logged observation of the same listing and view).
