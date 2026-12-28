@@ -15,4 +15,4 @@
 __pycache__/
 # trips index (derived, rebuilt by `trips index`)
 .trips-index.sqlite
-.trips-index.sqlite.tmp
+.trips-index.*.tmp

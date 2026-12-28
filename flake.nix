@@ -73,7 +73,8 @@
         # The `trips` CLI (observation log, index, dedup), tests run at build.
         trips-cli = pkgs.python3Packages.buildPythonApplication {
           pname = "trips";
-          version = "0.0.0";
+          # Single version source: pyproject.toml (bumped by release-please).
+          version = (builtins.fromTOML (builtins.readFile ./pyproject.toml)).project.version;
           pyproject = true;
           src = nixpkgs.lib.fileset.toSource {
             root = ./.;
@@ -82,6 +83,7 @@
               ./README.md
               ./src
               ./tests
+              ./scripts/check_no_pii.py
             ];
           };
           build-system = [ pkgs.python3Packages.hatchling ];

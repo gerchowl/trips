@@ -24,20 +24,31 @@ def _cmd_obs_add(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_index(args: argparse.Namespace) -> int:
+def _build(args: argparse.Namespace) -> index.BuildResult | None:
+    """Rebuild the index; bad files are skipped with a warning (fatal with --strict)."""
     try:
-        path = index.build(args.root)
-    except ValueError as exc:
-        print(f"trips index: {exc}", file=sys.stderr)
+        return index.build(args.root, strict=args.strict)
+    except RecordError as exc:
+        print(f"trips: --strict: {exc}", file=sys.stderr)
+        return None
+
+
+def _cmd_index(args: argparse.Namespace) -> int:
+    result = _build(args)
+    if result is None:
         return 1
-    counts = index.summary(path)
-    print(f"{path.name}: " + ", ".join(f"{v} {k}" for k, v in counts.items()))
+    counts = index.summary(result.path)
+    print(f"{result.path.name}: " + ", ".join(f"{v} {k}" for k, v in counts.items()))
+    if result.problems:
+        print(f"{len(result.problems)} problem(s) skipped, see above", file=sys.stderr)
     return 0
 
 
 def _cmd_dedup(args: argparse.Namespace) -> int:
-    path = index.build(args.root)  # always fresh: the index is derived data
-    proposals = dedup.propose(dedup.load_units(path), args.max_distance, args.min_score)
+    result = _build(args)  # always fresh: the index is derived data
+    if result is None:
+        return 1
+    proposals = dedup.propose(dedup.load_units(result.path), args.max_distance, args.min_score)
     if args.json:
         json.dump([p.as_dict() for p in proposals], sys.stdout, indent=2)
         print()
@@ -59,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--root", type=Path, default=Path.cwd(), help="instance repo root (default: cwd)"
     )
+    parser.add_argument("--strict", action="store_true", help="fail on any unreadable file or line")
     sub = parser.add_subparsers(dest="command", required=True)
 
     obs = sub.add_parser("obs", help="observation log").add_subparsers(dest="obs", required=True)

@@ -1,7 +1,8 @@
 """Rebuild the SQLite index from place Markdown and observation logs.
 
 The index is derived data: gitignored, rebuilt from scratch every time, in a
-fixed order, so the same repo content always yields the same rows.
+fixed order, so the same repo content always yields the same rows. A broken
+file is reported and skipped, never fatal (unless strict).
 """
 
 from __future__ import annotations
@@ -9,11 +10,25 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .observations import read_log
-from .records import canonical_json, fields_hash, geo_of, int_or_none, name_of, read_frontmatter
+from .observations import iter_log
+from .records import (
+    SLUG_RE,
+    RecordError,
+    canonical_json,
+    fields_hash,
+    first_present,
+    geo_of,
+    int_or_none,
+    name_of,
+    normalize_parking,
+    normalize_seen_at,
+    read_frontmatter,
+)
 
 INDEX_NAME = ".trips-index.sqlite"
 
@@ -28,6 +43,8 @@ CREATE TABLE places (
   beds INTEGER,
   bedrooms INTEGER,
   maxGuests INTEGER,
+  parkingSpaces INTEGER,
+  parkingKind TEXT,
   status TEXT,
   path TEXT NOT NULL,
   frontmatter TEXT NOT NULL
@@ -42,7 +59,7 @@ CREATE TABLE aliases (
 CREATE TABLE observations (
   source TEXT NOT NULL,
   sourceRef TEXT NOT NULL,
-  seenAt TEXT NOT NULL,
+  seenAt TEXT NOT NULL,           -- UTC, ...Z, sortable
   hash TEXT NOT NULL,
   name TEXT,
   lat REAL,
@@ -61,105 +78,140 @@ CREATE INDEX observations_ref ON observations (source, sourceRef, seenAt);
 """
 
 
-def _warn(msg: str) -> None:
-    print(f"trips index: {msg}", file=sys.stderr)
+@dataclass
+class BuildResult:
+    path: Path
+    problems: list[str] = field(default_factory=list)
 
 
-def _place_rows(root: Path) -> tuple[list[tuple], list[tuple]]:
-    places: list[tuple] = []
+def _place_row(root: Path, path: Path) -> tuple[tuple, list[dict[str, Any]]]:
+    fm = read_frontmatter(path)
+    if fm is None:
+        raise RecordError(f"{path.relative_to(root)}: no frontmatter")
+    slug = str(fm.get("slug") or path.stem)
+    if not SLUG_RE.match(slug):
+        raise RecordError(f"{path.relative_to(root)}: slug is not a slug: {slug!r}")
+    parking = normalize_parking(fm.get("parking"))
+    geo = geo_of(fm)
+    address = fm.get("address") if isinstance(fm.get("address"), dict) else {}
+    row = (
+        slug,
+        path.parent.parent.name,
+        name_of(fm),
+        first_present(fm, "locality") or address.get("locality"),
+        geo[0] if geo else None,
+        geo[1] if geo else None,
+        int_or_none(fm.get("beds")),
+        int_or_none(first_present(fm, "bedrooms", "numberOfRooms")),
+        int_or_none(fm.get("maxGuests")),
+        int_or_none(parking.get("spaces")) if parking else None,
+        parking.get("kind") if parking else None,
+        fm.get("status"),
+        path.relative_to(root).as_posix(),
+        canonical_json(fm),  # dates → ISO strings; NaN rejected
+    )
+    aliases = fm.get("aliases") or []
+    if not isinstance(aliases, list):
+        raise RecordError(f"{path.relative_to(root)}: aliases must be a list")
+    return row, aliases
+
+
+def _place_rows(root: Path, problems: list[str]) -> tuple[list[tuple], list[tuple]]:
+    places: dict[str, tuple] = {}
     aliases: dict[tuple[str, str], tuple] = {}
     for path in sorted(root.glob("destinations/*/places/*.md")):
-        fm = read_frontmatter(path)
-        if fm is None:
-            _warn(f"no frontmatter, skipped: {path.relative_to(root)}")
+        try:
+            row, raw_aliases = _place_row(root, path)
+        except (RecordError, UnicodeDecodeError, ValueError) as exc:
+            problems.append(f"skipped {exc}")
             continue
-        slug = str(fm.get("slug") or path.stem)
-        geo = geo_of(fm)
-        address = fm.get("address") if isinstance(fm.get("address"), dict) else {}
-        places.append(
-            (
-                slug,
-                path.parent.parent.name,
-                name_of(fm),
-                fm.get("locality") or address.get("locality"),
-                geo[0] if geo else None,
-                geo[1] if geo else None,
-                int_or_none(fm.get("beds")),
-                int_or_none(fm.get("bedrooms") or fm.get("numberOfRooms")),
-                int_or_none(fm.get("maxGuests")),
-                fm.get("status"),
-                path.relative_to(root).as_posix(),
-                canonical_json(fm),
-            )
-        )
-        for alias in fm.get("aliases") or []:
+        slug = row[0]
+        if slug in places:
+            problems.append(f"skipped {row[12]}: duplicate slug {slug} (first: {places[slug][12]})")
+            continue
+        places[slug] = row
+        for alias in raw_aliases:
             if not isinstance(alias, dict) or not alias.get("source") or not alias.get("ref"):
-                _warn(f"malformed alias in {slug}: {alias!r}")
+                problems.append(f"{row[12]}: malformed alias ignored: {alias!r}")
                 continue
             key = (str(alias["source"]), str(alias["ref"]))
             if key in aliases and aliases[key][2] != slug:
-                _warn(f"alias {key} claimed by {aliases[key][2]} and {slug}; keeping first")
+                problems.append(f"alias {key} claimed by {aliases[key][2]} and {slug}; kept first")
                 continue
             aliases[key] = (*key, slug, alias.get("url"))
-    seen: set[str] = set()
-    for row in places:
-        if row[0] in seen:
-            raise ValueError(f"duplicate place slug: {row[0]}")
-        seen.add(row[0])
-    return places, [aliases[k] for k in sorted(aliases)]
+    return [places[k] for k in sorted(places)], [aliases[k] for k in sorted(aliases)]
 
 
 def _json_or_none(value: Any) -> str | None:
     return None if value is None else canonical_json(value)
 
 
-def _observation_rows(root: Path) -> list[tuple]:
+def _observation_rows(root: Path, problems: list[str]) -> list[tuple]:
     rows = []
     for path in sorted(root.glob("observations/*.jsonl")):
         rel = path.relative_to(root).as_posix()
-        for line_no, obs in enumerate(read_log(path), start=1):
-            fields = obs.get("fields") or {}
-            geo = geo_of(fields)
-            rows.append(
-                (
-                    obs["source"],
-                    obs["sourceRef"],
-                    obs["seenAt"],
-                    obs.get("hash") or fields_hash(fields),
-                    name_of(fields),
-                    geo[0] if geo else None,
-                    geo[1] if geo else None,
-                    int_or_none(fields.get("beds")),
-                    int_or_none(fields.get("bedrooms")),
-                    int_or_none(fields.get("maxGuests")),
-                    canonical_json(fields),
-                    _json_or_none(obs.get("availability")),
-                    _json_or_none(obs.get("prices")),
-                    rel,
-                    line_no,
+        for line_no, obs in iter_log(path, problems=problems):
+            try:
+                fields = obs["fields"]
+                if not isinstance(fields, dict):
+                    raise RecordError("fields is not an object")
+                geo = geo_of(fields)
+                rows.append(
+                    (
+                        str(obs["source"]),
+                        str(obs["sourceRef"]),
+                        normalize_seen_at(obs["seenAt"]),
+                        obs.get("hash") or fields_hash(fields),
+                        name_of(fields),
+                        geo[0] if geo else None,
+                        geo[1] if geo else None,
+                        int_or_none(fields.get("beds")),
+                        int_or_none(fields.get("bedrooms")),
+                        int_or_none(fields.get("maxGuests")),
+                        canonical_json(fields),
+                        _json_or_none(obs.get("availability")),
+                        _json_or_none(obs.get("prices")),
+                        rel,
+                        line_no,
+                    )
                 )
-            )
+            except (KeyError, RecordError, ValueError) as exc:
+                problems.append(f"{rel}:{line_no}: skipped ({exc})")
     return rows
 
 
-def build(root: Path) -> Path:
-    """Rebuild root/.trips-index.sqlite atomically; return its path."""
-    places, aliases = _place_rows(root)
-    observations = _observation_rows(root)
+def build(root: Path, strict: bool = False) -> BuildResult:
+    """Rebuild root/.trips-index.sqlite atomically.
+
+    Problems (unreadable files, bad lines) are collected and the offending
+    record skipped; with strict=True they raise RecordError instead.
+    """
+    problems: list[str] = []
+    places, aliases = _place_rows(root, problems)
+    observations = _observation_rows(root, problems)
+    if strict and problems:
+        raise RecordError("; ".join(problems))
     target = root / INDEX_NAME
-    tmp = target.with_suffix(".sqlite.tmp")
-    tmp.unlink(missing_ok=True)
-    con = sqlite3.connect(tmp)
+    fd, tmp_name = tempfile.mkstemp(dir=root, prefix=".trips-index.", suffix=".tmp")
+    os.close(fd)
+    tmp = Path(tmp_name)
     try:
-        con.executescript(SCHEMA)
-        con.executemany(f"INSERT INTO places VALUES ({','.join('?' * 12)})", places)
-        con.executemany("INSERT INTO aliases VALUES (?,?,?,?)", aliases)
-        con.executemany(f"INSERT INTO observations VALUES ({','.join('?' * 15)})", observations)
-        con.commit()
-    finally:
-        con.close()
-    os.replace(tmp, target)
-    return target
+        con = sqlite3.connect(tmp)
+        try:
+            con.executescript(SCHEMA)
+            con.executemany(f"INSERT INTO places VALUES ({','.join('?' * 14)})", places)
+            con.executemany("INSERT INTO aliases VALUES (?,?,?,?)", aliases)
+            con.executemany(f"INSERT INTO observations VALUES ({','.join('?' * 15)})", observations)
+            con.commit()
+        finally:
+            con.close()
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    for problem in problems:
+        print(f"trips index: {problem}", file=sys.stderr)
+    return BuildResult(target, problems)
 
 
 def dump(path: Path) -> str:
@@ -180,6 +232,3 @@ def summary(path: Path) -> dict[str, int]:
         }
     finally:
         con.close()
-
-
-__all__ = ["INDEX_NAME", "build", "dump", "summary"]

@@ -17,7 +17,15 @@ pets: unknown                   # allowed | forbidden | on-request | unknown
 view: []                        # e.g. [valley, mountains, south-facing]
 balcony: null                   # true | false | null
 terrace: null
-parking: null
+parking:                        # structured; `true|false` shorthand accepted on read
+  spaces: 1                     # how many cars; 0 = none
+  kind: garage                  # garage | covered | outdoor | shared-garage | public-lot | street | none | unknown
+  location: on-site             # on-site | nearby | off-site
+  walkMinutes: null             # if not on-site
+  cost: {amount: null, currency: CHF, per: week}
+  included: null                # true = in the rent, false = extra (see cost), null = unknown
+  evCharging: null
+  winterAccess: null            # e.g. "cleared daily", "chains needed" (free text ok)
 wifi: null
 fireplace: null
 sauna: null

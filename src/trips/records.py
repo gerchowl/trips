@@ -1,4 +1,4 @@
-"""Shared helpers: canonical hashing, frontmatter, geo distance, field access."""
+"""Shared helpers: canonical hashing, timestamps, frontmatter, geo, field access."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import hashlib
 import json
 import math
 import re
-from datetime import datetime
+import unicodedata
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,62 +17,128 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 COUNT_FIELDS = ("beds", "bedrooms", "maxGuests")
 EARTH_RADIUS_M = 6_371_008.8
 
+# Extended ISO 8601 only: 2026-12-01T10:00[:00[.ffffff]](Z|±hh:mm)
+_ISO_EXTENDED = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})$"
+)
+
+PARKING_KINDS = {
+    "garage",
+    "covered",
+    "outdoor",
+    "shared-garage",
+    "public-lot",
+    "street",
+    "none",
+    "unknown",
+}
+PARKING_LOCATIONS = {"on-site", "nearby", "off-site"}
+PARKING_KEYS = {
+    "spaces",
+    "kind",
+    "location",
+    "walkMinutes",
+    "cost",
+    "included",
+    "evCharging",
+    "winterAccess",
+}
+
 
 class RecordError(ValueError):
     """A record that does not satisfy the schema."""
 
 
-def _drop_none(value: Any) -> Any:
+def normalize(value: Any) -> Any:
+    """Canonical form: NFC-trimmed strings, integral floats as ints, dates as ISO,
+    None dropped from mappings. Non-finite numbers are rejected."""
     if isinstance(value, dict):
-        return {k: _drop_none(v) for k, v in value.items() if v is not None}
-    if isinstance(value, list):
-        return [_drop_none(v) for v in value]
+        return {str(k): normalize(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list | tuple):
+        return [normalize(v) for v in value]
     if isinstance(value, str):
-        return value.strip()
+        return unicodedata.normalize("NFC", value).strip()
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise RecordError(f"non-finite number: {value!r}")
+        return int(value) if value.is_integer() else value
+    if isinstance(value, datetime | date):
+        return value.isoformat()
     return value
 
 
 def canonical_json(value: Any) -> str:
-    """Stable JSON: None dropped, strings stripped, keys sorted, no whitespace."""
-    return json.dumps(_drop_none(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """Stable JSON of normalize(value): keys sorted, no whitespace."""
+    return json.dumps(
+        normalize(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
 
 
 def fields_hash(fields: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(canonical_json(fields).encode()).hexdigest()
 
 
-def parse_datetime_with_offset(value: Any, key: str) -> datetime:
-    if not isinstance(value, str):
-        raise RecordError(f"{key} must be an ISO 8601 string")
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError as exc:
-        raise RecordError(f"{key} is not ISO 8601: {value!r}") from exc
-    if parsed.tzinfo is None:
-        raise RecordError(f"{key} needs an explicit UTC offset: {value!r}")
-    return parsed
+def parse_seen_at(value: Any, key: str = "seenAt") -> datetime:
+    """Extended ISO 8601 with an explicit offset → aware datetime."""
+    if not isinstance(value, str) or not _ISO_EXTENDED.match(value):
+        raise RecordError(
+            f"{key} must be extended ISO 8601 with offset, e.g. 2026-12-01T10:00:00+01:00: "
+            f"{value!r}"
+        )
+    return datetime.fromisoformat(value)
+
+
+def to_utc_z(moment: datetime) -> str:
+    """Uniform, sortable UTC form: 2026-12-01T09:00:00Z (sub-seconds kept if present)."""
+    utc = moment.astimezone(UTC)
+    spec = "microseconds" if utc.microsecond else "seconds"
+    return utc.replace(tzinfo=None).isoformat(timespec=spec) + "Z"
+
+
+def normalize_seen_at(value: Any) -> str:
+    return to_utc_z(parse_seen_at(value))
 
 
 def read_frontmatter(path: Path) -> dict[str, Any] | None:
-    """YAML frontmatter of a Markdown file, or None if it has none."""
-    text = path.read_text(encoding="utf-8")
+    """YAML frontmatter of a Markdown file; None if it has none.
+
+    Raises RecordError (naming the file) on YAML errors.
+    """
+    text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
     if not text.startswith("---\n"):
         return None
-    end = text.find("\n---", 4)
+    end = text.find("\n---", 3)
     if end == -1:
         return None
-    data = yaml.safe_load(text[4:end])
+    try:
+        data = yaml.safe_load(text[4:end])
+    except yaml.YAMLError as exc:
+        raise RecordError(f"{path}: invalid YAML frontmatter: {exc}") from exc
     return data if isinstance(data, dict) else None
 
 
+def _finite_pair(lat: Any, lon: Any) -> tuple[float, float] | None:
+    try:
+        pair = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return None
+    return pair if all(math.isfinite(v) for v in pair) else None
+
+
 def geo_of(record: dict[str, Any]) -> tuple[float, float] | None:
-    """lat/lon from `geo: {lat, lon}` or `coordinates: [lat, lon]`."""
+    """lat/lon from `geo: {lat, lon}` or `coordinates: [lat, lon]`; None if absent/invalid."""
     geo = record.get("geo")
-    if isinstance(geo, dict) and geo.get("lat") is not None and geo.get("lon") is not None:
-        return float(geo["lat"]), float(geo["lon"])
+    if isinstance(geo, dict):
+        return _finite_pair(geo.get("lat"), geo.get("lon"))
     coords = record.get("coordinates")
-    if isinstance(coords, list | tuple) and len(coords) == 2 and None not in coords:
-        return float(coords[0]), float(coords[1])
+    if isinstance(coords, list | tuple) and len(coords) == 2:
+        return _finite_pair(*coords)
     return None
 
 
@@ -79,7 +146,7 @@ def name_of(record: dict[str, Any]) -> str | None:
     for key in ("name", "title", "technicalName"):
         value = record.get(key)
         if isinstance(value, str) and value.strip():
-            return value.strip()
+            return unicodedata.normalize("NFC", value).strip()
     return None
 
 
@@ -88,8 +155,44 @@ def int_or_none(value: Any) -> int | None:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def first_present(record: dict[str, Any], *keys: str) -> Any:
+    """First key whose value is not None (0 and False count as present)."""
+    for key in keys:
+        if record.get(key) is not None:
+            return record[key]
+    return None
+
+
+def normalize_parking(value: Any) -> dict[str, Any] | None:
+    """Structured parking; the boolean shorthand of adapters is accepted.
+
+    true → {spaces: None, kind: unknown}; false → {spaces: 0, kind: none}.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return {"spaces": None, "kind": "unknown"} if value else {"spaces": 0, "kind": "none"}
+    if not isinstance(value, dict):
+        raise RecordError(f"parking must be a mapping or boolean: {value!r}")
+    unknown = set(value) - PARKING_KEYS
+    if unknown:
+        raise RecordError(f"unknown parking keys: {', '.join(sorted(unknown))}")
+    kind = value.get("kind")
+    if kind is not None and kind not in PARKING_KINDS:
+        raise RecordError(f"parking.kind must be one of {sorted(PARKING_KINDS)}: {kind!r}")
+    location = value.get("location")
+    if location is not None and location not in PARKING_LOCATIONS:
+        raise RecordError(
+            f"parking.location must be one of {sorted(PARKING_LOCATIONS)}: {location!r}"
+        )
+    spaces = value.get("spaces")
+    if spaces is not None and (isinstance(spaces, bool) or int_or_none(spaces) is None):
+        raise RecordError(f"parking.spaces must be an integer: {spaces!r}")
+    return dict(value)
 
 
 def haversine_m(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -98,4 +201,4 @@ def haversine_m(a: tuple[float, float], b: tuple[float, float]) -> float:
         math.sin((lat2 - lat1) / 2) ** 2
         + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
     )
-    return 2 * EARTH_RADIUS_M * math.asin(math.sqrt(h))
+    return 2 * EARTH_RADIUS_M * math.asin(min(1.0, math.sqrt(h)))
