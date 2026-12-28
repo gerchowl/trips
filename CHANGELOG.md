@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/gerchowl/trips/compare/v0.1.0...v0.2.0) (2026-12-28)
+
+
+### Features
+
+* POIs, walking distances to boarding points and navette, map ([b00ae73](https://github.com/gerchowl/trips/commit/b00ae73fc466ab7801b96a7ccbd463aee87c0a54)), refs [#8](https://github.com/gerchowl/trips/issues/8)
+
 ## 0.1.0 (2026-12-28)
 
 
