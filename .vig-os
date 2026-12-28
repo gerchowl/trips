@@ -306,7 +306,7 @@ DEVKIT_DRIFT_CHECK=
 # fails ONE early ci.yml step when a declared language's marker file is missing;
 # `nix` is declared but never gated (no single marker file). Written back only
 # for a non-empty value (#1478).
-DEVKIT_LANGUAGES=
+DEVKIT_LANGUAGES=python
 
 # Required release PR approvals when rulesets return HTTP 403 (plan limit).
 # Empty defaults to 1; solo consumers may set 0. Real rulesets take precedence.

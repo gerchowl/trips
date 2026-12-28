@@ -70,7 +70,31 @@
             rapidfuzz
           ]
         );
+        # The `trips` CLI (observation log, index, dedup), tests run at build.
+        trips-cli = pkgs.python3Packages.buildPythonApplication {
+          pname = "trips";
+          version = "0.0.0";
+          pyproject = true;
+          src = nixpkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = nixpkgs.lib.fileset.unions [
+              ./pyproject.toml
+              ./README.md
+              ./src
+              ./tests
+            ];
+          };
+          build-system = [ pkgs.python3Packages.hatchling ];
+          dependencies = with pkgs.python3Packages; [
+            pyyaml
+            rapidfuzz
+          ];
+          nativeCheckInputs = [ pkgs.python3Packages.pytestCheckHook ];
+          meta.mainProgram = "trips";
+        };
+
         tools = [
+          trips-cli
           python
           pkgs.jq
           pkgs.yq-go
@@ -141,6 +165,8 @@
         refsOptionalTypes = vigOsList "DEVKIT_REFS_OPTIONAL_TYPES";
       in
       {
+        packages.default = trips-cli;
+
         packages.tools = pkgs.buildEnv {
           name = "trips-tools";
           paths = tools;

@@ -47,6 +47,11 @@ data/
 
 # trips
 /result
+/result-*
+__pycache__/
+# trips index (derived, rebuilt by `trips index`)
+.trips-index.sqlite
+.trips-index.sqlite.tmp
 
 # flake-hooks opt-in (#1092): the generated .pre-commit-config.yaml is a
 # /nix/store symlink — never commit it.

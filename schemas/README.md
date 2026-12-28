@@ -14,5 +14,21 @@ Conventions
 - References between records are slugs: `source: rentalp`, `place: lac-noir-24`.
 - Season keys: `<year>-W<iso-week>` plus a tag from `seasons.yml`.
 
-Records: [place](place.md) · [source](source.md) · [trip](trip.md) ·
+Records: [place](place.md) · [observation](observation.md) · [source](source.md) · [trip](trip.md) ·
 [stay](stay.md) · [person](person.md)
+
+Place core fields: `beds`, `bedrooms`, `maxGuests`, `floorSize`,
+`pets` (`allowed | forbidden | on-request | unknown`), `view` (list),
+`balcony`, `terrace`, `parking`, `wifi`, `fireplace`, `sauna`, `accessible`,
+`locality`, `geo`. `null` means unknown — never guess. Anything else goes in
+the open `extra:` map; a key that keeps recurring there is promoted to core.
+
+## Tooling
+
+In an instance repo shell (`trips` on PATH from this flake):
+
+- `trips obs add <source> <file|->` — validate and append observations
+- `trips index` — rebuild `.trips-index.sqlite` (derived, gitignore it)
+- `trips dedup [--json] [--max-distance M] [--min-score S]` — propose
+  same-unit pairs from distance, bed/room/guest counts and name similarity;
+  never merges
