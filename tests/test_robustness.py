@@ -81,12 +81,18 @@ def test_same_instant_different_offset_is_a_duplicate(tmp_path):
 def test_latest_compares_instants_not_strings(tmp_path):
     log = observations.log_path(tmp_path, "p")
     log.parent.mkdir(parents=True)
-    # hand-written log with mixed offsets: 10:00+01:00 (09:00Z) is OLDER than 09:30Z
+    # hand-written log with mixed offsets: 10:00+01:00 (09:00Z) is OLDER than 09:30Z.
+    # Lines are v2-shape (schemaVersion: 2) — v1 is a hard error outside migrate.
     log.write_text(
-        json.dumps({**_obs(title="OLD"), "source": "p", "hash": "h1"})
+        json.dumps({**_obs(title="OLD"), "source": "p", "hash": "h1", "schemaVersion": 2})
         + "\n"
         + json.dumps(
-            {**_obs(seen="2026-12-01T09:30:00Z", title="NEW"), "source": "p", "hash": "h2"}
+            {
+                **_obs(seen="2026-12-01T09:30:00Z", title="NEW"),
+                "source": "p",
+                "hash": "h2",
+                "schemaVersion": 2,
+            }
         )
         + "\n"
     )

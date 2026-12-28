@@ -155,7 +155,7 @@ def _json_or_none(value: Any) -> str | None:
 
 
 def iter_observations(
-    root: Path, problems: list[str] | None = None
+    root: Path, problems: list[str] | None = None, *, strict: bool = False
 ) -> Iterator[tuple[str, int, dict[str, Any]]]:
     """Yield `(relpath, line_no, obs_dict)` for every observation under `root`.
 
@@ -165,12 +165,18 @@ def iter_observations(
     lines are silently dropped (callers that want errors pass the list).
     Every yielded dict carries normalized `seenAt` (UTC Z), computed `hash`
     (when absent), and `view`.
+
+    With `strict=True`, `iter_log`'s own problems (v1 lines, dangling stubs)
+    raise RecordError straight through — per issue #21.
     """
     if problems is None:
         problems = []
     for path in sorted(root.glob("observations/*.jsonl")):
         rel = path.relative_to(root).as_posix()
-        for line_no, obs in iter_log(path, problems=problems):
+        # iter_log decodes v2 back to today's shape and resolves `same_as`
+        # stubs against earlier entries in the same file; a dangling stub is
+        # a problem (fatal with --strict, per issue #21).
+        for line_no, obs in iter_log(path, problems=problems, strict=strict):
             try:
                 fields = obs["fields"]
                 if not isinstance(fields, dict):
@@ -191,9 +197,9 @@ def iter_observations(
                 problems.append(f"{rel}:{line_no}: skipped ({exc})")
 
 
-def _observation_rows(root: Path, problems: list[str]) -> list[tuple]:
+def _observation_rows(root: Path, problems: list[str], *, strict: bool = False) -> list[tuple]:
     rows = []
-    for rel, line_no, obs in iter_observations(root, problems):
+    for rel, line_no, obs in iter_observations(root, problems, strict=strict):
         try:
             fields = obs["fields"]
             geo = geo_of(fields)
@@ -285,7 +291,7 @@ def build(root: Path, strict: bool = False) -> BuildResult:
     """
     problems: list[str] = []
     places, aliases = _place_rows(root, problems)
-    observations = _observation_rows(root, problems)
+    observations = _observation_rows(root, problems, strict=strict)
     derived = _view_rows(root, places, aliases, observations, problems)
     if strict and problems:
         raise RecordError("; ".join(problems))
