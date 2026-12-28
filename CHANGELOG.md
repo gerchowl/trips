@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/gerchowl/trips/compare/v0.2.0...v0.3.0) (2026-12-28)
+
+
+### Features
+
+* listing and effective views, trips show/list ([7a99d1b](https://github.com/gerchowl/trips/commit/7a99d1b19f79a3e74b8e9aff4efb3d60f73dc6a3))
+
 ## [0.2.0](https://github.com/gerchowl/trips/compare/v0.1.0...v0.2.0) (2026-12-28)
 
 
