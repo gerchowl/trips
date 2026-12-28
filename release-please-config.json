@@ -5,7 +5,14 @@
       "release-type": "python",
       "package-name": "trips",
       "changelog-path": "CHANGELOG.md",
-      "include-v-in-tag": true
+      "include-v-in-tag": true,
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "uv.lock",
+          "jsonpath": "$.package[?(@.name.value=='trips')].version"
+        }
+      ]
     }
   },
   "include-component-in-tag": false
