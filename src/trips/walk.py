@@ -398,8 +398,14 @@ def minutes_and_climb(
 # ---------------------------------------------------------------- places and walks
 
 
-def load_places(dest: Path) -> list[dict[str, Any]]:
-    """Places with geo from `<dest>/places/*.md`; files without geo are skipped."""
+def load_places(dest: Path, from_index: bool = False) -> list[dict[str, Any]]:
+    """Places with geo from `<dest>/places/*.md`; files without geo are skipped.
+
+    from_index: the effective records of this destination instead (place files and
+    listings without one, keyed by their effective id), from a fresh index.
+    """
+    if from_index:
+        return _effective_places(dest)
     places = []
     for path in sorted((dest / "places").glob("*.md")):
         meta = read_frontmatter(path)
@@ -410,6 +416,41 @@ def load_places(dest: Path) -> list[dict[str, Any]]:
             continue
         places.append({**meta, "_geo": where, "_slug": meta.get("slug") or path.stem})
     return places
+
+
+def _effective_places(dest: Path) -> list[dict[str, Any]]:
+    import sqlite3
+
+    from . import index as index_mod  # late: index imports views, views nothing from here
+
+    root = dest.parent.parent
+    path = index_mod.build(root).path
+    con = sqlite3.connect(path)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            "SELECT * FROM effective WHERE destination = ? AND lat IS NOT NULL ORDER BY id",
+            (dest.name,),
+        ).fetchall()
+        parking = {
+            r["id"]: json.loads(r["value"])
+            for r in con.execute("SELECT id, value FROM effective_fields WHERE field = 'parking'")
+        }
+    finally:
+        con.close()
+    return [
+        {
+            "name": r["name"],
+            "beds": r["beds"],
+            "bedrooms": r["bedrooms"],
+            "parking": parking.get(r["id"]),
+            "status": r["status"],
+            "lastScore": r["score"],
+            "_geo": (r["lat"], r["lon"]),
+            "_slug": r["id"],
+        }
+        for r in rows
+    ]
 
 
 def resolve_boarding_points(items: list[Any], pois: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -479,6 +520,7 @@ def compute(
     per_kind: int = DEFAULT_PER_KIND,
     factor: float = 1.0,
     warn=None,
+    from_index: bool = False,
 ) -> list[dict[str, Any]]:
     """Nearest `per_kind` POIs of every boarding/stop kind per place, by walking minutes."""
     if not factor > 0:
@@ -500,7 +542,7 @@ def compute(
         kinds = [k for k in poi_mod.KINDS if k != "lift-top"]  # tops are never boarding
     walks: list[dict[str, Any]] = []
     warned: set[str] = set()
-    for place in load_places(dest):
+    for place in load_places(dest, from_index):
         origin = place["_geo"]
         candidates: list[tuple[str, dict[str, Any]]] = []
         for kind in kinds:
@@ -795,6 +837,30 @@ def write_walks(
     body = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=200)
     path.write_text(header + body, encoding="utf-8")
     return path
+
+
+def keep_implicit(
+    dest: Path, walks: list[dict[str, Any]], summary: list[dict[str, Any]] | None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, int]:
+    """Carry over rows of implicit records (`source:sourceRef`, written by
+    `--from-index`) from the existing walks.yml, so a run over place files only
+    does not drop them. Returns (walks, summary, number of records kept)."""
+    doc = _walks_doc(dest)
+    computed = {w["place"] for w in walks} | {p["place"] for p in summary or []}
+    kept_walks = [
+        w
+        for w in doc.get("walks") or []
+        if ":" in str(w.get("place")) and w.get("place") not in computed
+    ]
+    kept_places = [
+        p
+        for p in doc.get("places") or []
+        if ":" in str(p.get("place")) and p.get("place") not in computed
+    ]
+    kept = {w["place"] for w in kept_walks} | {p["place"] for p in kept_places}
+    if summary is not None or kept_places:
+        summary = list(summary or []) + kept_places
+    return walks + kept_walks, summary, len(kept)
 
 
 def _walks_doc(dest: Path) -> dict[str, Any]:
