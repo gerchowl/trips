@@ -374,3 +374,17 @@ def test_list_max_to_lift_with_walks(listed: Path, capsys) -> None:
     readme = listed / "destinations/testville/README.md"
     readme.write_text("---\nbbox: [46.20, 7.52, 46.22, 7.54]\n---\n")
     assert ids(listed, "--max-to-lift", "5", capsys=capsys) == ["chalet-alpha"]
+
+
+def test_load_places_from_index_includes_implicit_listings(instance: Path) -> None:
+    from trips import walk
+
+    readme = instance / "destinations/testville/README.md"
+    readme.write_text("---\nbbox: [46.20, 7.52, 46.22, 7.54]\n---\n")
+    write_jsonl(instance, "agency-x", [detail("W1", SEEN_1)])
+    dest = instance / "destinations/testville"
+    assert [p["_slug"] for p in walk.load_places(dest)] == ["chalet-alpha"]
+    got = {p["_slug"]: p for p in walk.load_places(dest, from_index=True)}
+    assert set(got) == {"agency-x:W1", "chalet-alpha"}
+    assert got["agency-x:W1"]["_geo"] == (46.2101, 7.5302)
+    assert got["agency-x:W1"]["parking"] == {"spaces": 1, "kind": "outdoor"}
