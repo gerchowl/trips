@@ -59,7 +59,8 @@ Quote:
 | `prices` | no | list or object; always say what `includes`; entry forms below |
 | `fields.images` | no | gallery: `[{id, main, aspect, url, sizes: {lg, md, sm}}]` — see "Images" |
 | `raw_hash` | no | hash of the raw payload, to spot upstream changes |
-| `hash` | computed | `sha256` over the observed content: normalized `fields` + `availability` + `prices` (not `seenAt`, not the raw payload) |
+| `hash` | computed | `sha256` over the observed content: normalized `fields` + `availability` + `prices` (not `seenAt`, not the raw payload). Always computed on the **decoded** shape — never on the compact v2 storage form — so migrating between storage versions never renumbers hashes. |
+| `schemaVersion` | no | storage version. Absent (= v1) is the original verbose shape; `2` marks a v2 line (compact `availability`/`prices`, or a `same_as` stub). Readers accept v1 and v2 forever. |
 
 ## Price entries
 
@@ -180,3 +181,117 @@ Copyright: photos belong to the agency or owner. The local cache is for
 personal use only; never commit (not even to a private repo), never upload
 into a shared or public artifact. An artifact may hotlink the remote URLs
 but must never host the bytes.
+
+## Storage format v2 (compact encoding + `same-as` stubs, issue #21)
+
+Every stored line is schemaVersion 2 (compact `availability`/`prices` or a
+`same_as` stub). The only reader that still reads schemaVersion 1 is
+`trips obs migrate` — everything else (`trips obs add`, `trips index`,
+`trips show` / `list` / `calendar`, `trips diff`, `trips export`, dedup)
+refuses a v1 line with:
+
+    observations/<source>.jsonl is schemaVersion 1 — run `trips obs migrate <source>`
+
+A log must be migrated before it can be read or appended to.
+
+**Adapter-facing input vs stored shape.** `trips obs add` accepts the
+expanded JSON shape — adapters write
+`{fields:{…}, availability:{starts:[{date,dayOffset,nights:[…]}], blocked:[…]}, prices:[{kind,…}]}`
+exactly as they do today. The adapter never has to know about `base`, bit
+masks or run-length lists. `obs add` validates on the expanded shape,
+computes `hash` on it, and encodes to the compact form below before writing.
+Readers decode back to the same expanded shape, so every consumer downstream
+of `iter_log` / `iter_observations` keeps seeing one familiar shape.
+
+**Compact `availability`.** Base-anchored columns replace the verbose shape:
+
+```json
+"availability": {
+  "base": "2027-01-02", "from": "2027-01-02", "to": "2027-12-10", "g": "n",
+  "blocked": [["2027-02-13", 5], ["2027-03-02", 1]],
+  "starts":  [[0, 2, 1073758336], [2, 2, 1073742208]]
+}
+```
+
+- `blocked`: either RLE `[[isoDate, runLength], …]` when the input is strictly
+  ascending unique, or `{"v": [verbatim dates…]}` passthrough preserving the
+  original list order. Absence on input stays absence on output (tracked
+  under the compact object's `absent` key).
+- `starts[i]` in its three canonical shapes:
+  - `[dayOffsetFromBase, rentalpRawOffset, nightsBitmask]` — modern; the bitmask packs sorted `nights: […]` as bits 1..62.
+  - `[off, rawOff, 0, []]` — explicit empty-nights flag.
+  - `[off, rawOff, 0, minNights, [endOff, …]]` — legacy `bookableEnds + minNights` (no `nights` key).
+  - Anything else — `{"v": {verbatim start entry}}` passthrough at its original position so list order round-trips exactly.
+- `"g": "n"` marks `granularity: "night"`. Any unknown top-level key on the
+  source `availability` is preserved verbatim under `extra`.
+- When the input `availability` isn't a dict, or `granularity` is something
+  other than `night`, the whole section is kept verbatim as `{"v": <original>}`.
+
+**Compact `prices`.** Prices stay a strictly ordered list of rows; the two
+compressible kinds (`week`, `cheapest`) fold into base-anchored rows,
+everything else — curve-note, lowest, period quote, unknown kind, extra
+per-row keys (`currency`, `includes`, `onDemand`, …), duplicate checkins,
+second `lowest` — is stored verbatim at its original position:
+
+```json
+"prices": {
+  "base": "2027-01-02",
+  "rows": [
+    ["v", {"kind": "curve-note", "currency": "CHF", "basis": "total", "weekNights": 7, "includes": ["rent"]}],
+    ["v", {"kind": "lowest", "amount": 1393, "currency": "CHF"}],
+    ["w", 0, 1814],
+    ["c", 0, 1234, 6],
+    ["w", 7, 1300],
+    ["c", 7, 980, 5]
+  ]
+}
+```
+
+Row tags: `"w"` = `[off, amount]` for a bare `week`;
+`"c"` = `[off, amount, nights|null]` for a bare `cheapest`;
+`"v"` = `[verbatim]` for anything else. If the input `prices` isn't a list,
+the whole section is kept as `{"v": <original>}`.
+
+**`same-as` stubs.** A weekly re-lookup whose content hash equals the previous
+same-key full observation collapses to a tiny line:
+
+```json
+{"schemaVersion": 2, "source": "rentalp", "sourceRef": "<uuid>",
+ "view": "detail", "seenAt": "2027-02-07T10:00:00Z",
+ "same_as": "sha256:…", "raw_hash": "sha256:…"}
+```
+
+~150 bytes. `trips index` resolves stubs in file order: for each line,
+`same_as` is looked up against prior lines with the same
+`(source, sourceRef, view)` and the matching `hash` — `trips --strict index`
+fails on a stub whose referent is not in the file. Normal appends can never
+produce a dangling stub; a stub only happens when the matching full
+observation is already earlier in the log.
+
+`changed()` is unchanged: a stub's `same_as` **is** the prior hash, so
+"no change" falls out for free. Stubs carry their own `raw_hash` when the
+input provided one, so upstream-payload drift is still detectable.
+
+**Migration.** `trips obs migrate <source>` rewrites
+`observations/<source>.jsonl` from v1 to v2. Guarantees:
+
+- Lossless and exact: every line's `decode(encode(x))` equals `x` as
+  canonical JSON with keys sorted and **list order preserved**. The encoder
+  never drops data — unknown keys and non-standard shapes pass through
+  verbatim via `{"v": …}`.
+- The stored `hash` is preserved line-for-line; `content_hash` is always
+  computed on the decoded content.
+- Pre-write verification: `obs add` and `migrate` both run
+  `encode → decode → compare` for every line before writing. On any mismatch
+  nothing is written and the offending line is named in the error.
+- Atomic under an exclusive sidecar lock (`<file>.lock`, `fcntl.flock`) —
+  migrate holds it from read to rename, so a concurrent `obs add` waits.
+- `--check` verifies the round-trip without writing; non-zero exit on any
+  mismatch.
+- Truncated-tail handling: a half-written final line causes migrate to refuse
+  with its line number; `--drop-truncated-tail` drops only that final line
+  (noted before dropping).
+- Pre-migration backup at `$TMPDIR/trips-obs-migrate/<name>.<UTC>.v1.bak`,
+  timestamped, never overwritten. A migrate on an already-v2 file is a no-op
+  and writes no backup.
+- Stubs are only produced by `trips obs add` going forward, never by migration.

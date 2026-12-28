@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 from . import (
@@ -33,6 +35,42 @@ def _cmd_obs_add(args: argparse.Namespace) -> int:
         return 1
     path = observations.log_path(args.root, args.source).relative_to(args.root)
     print(f"{written} written, {skipped} duplicate(s) skipped -> {path}")
+    return 0
+
+
+def _cmd_obs_migrate(args: argparse.Namespace) -> int:
+    """Migrate observations/<source>.jsonl from v1 to v2 (compact encoding).
+
+    Lossless: every line round-trips (decoded v2 == v1); stored `hash` is kept
+    as-is. With `--check`, nothing is written; a non-zero exit code means at
+    least one line would not round-trip. On success a `.v1.bak` is written to
+    `$TMPDIR`, never inside the repo.
+    """
+    path = observations.log_path(args.root, args.source)
+    if not path.exists():
+        print(f"trips obs migrate: no log at {path}", file=sys.stderr)
+        return 1
+    backup_dir = None
+    if not args.check:
+        tmp_root = os.environ.get("TMPDIR") or tempfile.gettempdir()
+        backup_dir = Path(tmp_root) / "trips-obs-migrate"
+    result = observations.migrate_file(path, check=args.check, backup_dir=backup_dir)
+    rel = path.relative_to(args.root)
+    before, after = result["before_bytes"], result["after_bytes"]
+    pct = 0.0 if before == 0 else 100.0 * (before - after) / before
+    verb = "would migrate" if args.check else ("migrated" if result["migrated"] else "aborted")
+    print(f"trips obs migrate: {verb} {rel}: {before} -> {after} bytes ({pct:+.1f}%)")
+    if result["problems"]:
+        for p in result["problems"]:
+            print(f"trips obs migrate: {rel}: {p}", file=sys.stderr)
+        return 1
+    if args.check and not result["ok"]:
+        return 1
+    if not args.check and backup_dir is not None:
+        print(
+            f"trips obs migrate: v1 backup at {backup_dir / (path.name + '.v1.bak')}",
+            file=sys.stderr,
+        )
     return 0
 
 
@@ -90,6 +128,17 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("source", help="source slug, e.g. rentalp")
     add.add_argument("file", help="JSON object, array or JSONL file; - for stdin")
     add.set_defaults(func=_cmd_obs_add)
+
+    migrate = obs.add_parser(
+        "migrate", help="rewrite observations/<source>.jsonl in the compact v2 format"
+    )
+    migrate.add_argument("source", help="source slug, e.g. rentalp")
+    migrate.add_argument(
+        "--check",
+        action="store_true",
+        help="verify lossless round-trip only; write nothing; non-zero exit on mismatch",
+    )
+    migrate.set_defaults(func=_cmd_obs_migrate)
 
     sub.add_parser("index", help="rebuild the SQLite index").set_defaults(func=_cmd_index)
 

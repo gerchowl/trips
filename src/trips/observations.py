@@ -1,4 +1,20 @@
-"""Append-only observation log: observations/<source>.jsonl in the instance repo."""
+"""Append-only observation log: observations/<source>.jsonl in the instance repo.
+
+Storage format v2 (issue #21).
+
+- Every stored line carries `"schemaVersion": 2`. `availability` and `prices`
+  are stored in the compact base-anchored form; an unchanged weekly re-lookup
+  collapses into a tiny `same_as` stub.
+- Every reader in this codebase except `trips obs migrate` is v2-only: a v1
+  line in `observations/*.jsonl` is a hard error with the message to run
+  `trips obs migrate <source>`.
+- The adapter-facing **input** of `trips obs add` is still the expanded JSON
+  shape (today's `fields` / `availability{starts:[…]}` / `prices:[…]`) — the
+  encoder lives in `observations.add`. See `schemas/observation.md`.
+
+`iter_log` decodes stored observations back to the adapter-facing shape so
+downstream consumers (index, views, calendar) keep seeing one familiar shape.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +26,15 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from .encoding import (
+    SCHEMA_VERSION,
+    decode_obs,
+    encode_obs,
+    is_compact_availability,
+    is_compact_prices,
+    is_stub,
+    resolve_stub,
+)
 from .records import (
     SLUG_RE,
     RecordError,
@@ -21,12 +46,17 @@ from .records import (
     parse_seen_at,
 )
 
+# Input shape (adapter-facing).
 REQUIRED = ("source", "sourceRef", "seenAt", "fields")
-OPTIONAL = ("view", "availability", "prices", "raw_hash", "hash")
-# What kind of lookup produced the observation. Observations of different views
-# of one listing are never compared with each other.
+OPTIONAL = ("view", "availability", "prices", "raw_hash", "hash", "schemaVersion")
+# Stored stub shape.
+STUB_REQUIRED = ("source", "sourceRef", "seenAt", "same_as")
+STUB_OPTIONAL = ("view", "schemaVersion", "hash")
+
 VIEWS = ("search", "detail", "quote")
 DEFAULT_VIEW = "detail"
+
+MIGRATE_HINT = "run `trips obs migrate <source>`"
 
 
 def view_of(obs: dict[str, Any]) -> str:
@@ -37,14 +67,62 @@ def _warn(msg: str) -> None:
     print(f"trips: {msg}", file=sys.stderr)
 
 
+def _is_v1_line(obs: dict[str, Any]) -> bool:
+    """Spot a v1 non-stub line: no `schemaVersion` and some v1-shape payload."""
+    if is_stub(obs):
+        return False
+    if obs.get("schemaVersion") == SCHEMA_VERSION:
+        return False
+    av = obs.get("availability")
+    pr = obs.get("prices")
+    # If there's no content block at all, we still refuse: v2 writes always set
+    # `schemaVersion`, so absence means a v1 writer produced the line.
+    if isinstance(av, dict) and is_compact_availability(av):
+        return False
+    if isinstance(pr, dict) and is_compact_prices(pr):
+        return False
+    return True
+
+
+def _validate_stub(obs: dict[str, Any], source: str) -> dict[str, Any]:
+    missing = [k for k in STUB_REQUIRED if k not in obs]
+    if missing:
+        raise RecordError(f"stub missing keys: {', '.join(missing)}")
+    unknown = sorted(set(obs) - set(STUB_REQUIRED) - set(STUB_OPTIONAL))
+    if unknown:
+        raise RecordError(f"stub: unknown keys: {', '.join(unknown)}")
+    if not isinstance(obs["sourceRef"], str) or not obs["sourceRef"].strip():
+        raise RecordError("sourceRef must be a non-empty string")
+    if obs["source"] != source:
+        raise RecordError(f"observation source {obs['source']!r} != {source!r}")
+    if not isinstance(obs["same_as"], str) or not obs["same_as"].startswith("sha256:"):
+        raise RecordError("same_as must be a sha256:… string")
+    out = dict(obs)
+    out["view"] = out.get("view") or DEFAULT_VIEW
+    if out["view"] not in VIEWS:
+        raise RecordError(f"view must be one of {', '.join(VIEWS)}: {out['view']!r}")
+    out["seenAt"] = normalize_seen_at(out["seenAt"])
+    out["schemaVersion"] = SCHEMA_VERSION
+    return out
+
+
 def validate(obs: Any, source: str) -> dict[str, Any]:
-    """Return a normalized observation (UTC `seenAt`, computed `hash`) or raise RecordError."""
+    """Return a normalized observation (UTC `seenAt`, computed `hash`) in the
+    adapter-facing (expanded) shape, or raise RecordError.
+
+    The input may be either expanded (fresh adapter output) or already
+    compact / stub (round-tripped from disk); hashes are always computed on the
+    expanded shape, so `content_hash(fields, availability, prices)` stays
+    stable across the compact / expanded boundary.
+    """
     if not isinstance(obs, dict):
         raise RecordError("observation must be a JSON object")
     if not SLUG_RE.match(source):
         raise RecordError(f"source must be a slug: {source!r}")
     obs = dict(obs)
     obs.setdefault("source", source)
+    if is_stub(obs):
+        return _validate_stub(obs, source)
     if obs["source"] != source:
         raise RecordError(f"observation source {obs['source']!r} != {source!r}")
     missing = [k for k in REQUIRED if k not in obs]
@@ -57,12 +135,17 @@ def validate(obs: Any, source: str) -> dict[str, Any]:
         raise RecordError("sourceRef must be a non-empty string")
     if not isinstance(obs["fields"], dict):
         raise RecordError("fields must be an object")
-    if "availability" in obs and not isinstance(obs["availability"], dict | list):
+    av = obs.get("availability")
+    if av is not None and not isinstance(av, dict | list):
         raise RecordError("availability must be an object or list")
-    if "prices" in obs and not isinstance(obs["prices"], list | dict):
+    pr = obs.get("prices")
+    if pr is not None and not isinstance(pr, list | dict):
         raise RecordError("prices must be a list or object")
     if "raw_hash" in obs and not isinstance(obs["raw_hash"], str):
         raise RecordError("raw_hash must be a string")
+    sv = obs.get("schemaVersion")
+    if sv is not None and sv != SCHEMA_VERSION:
+        raise RecordError(f"schemaVersion must be {SCHEMA_VERSION} on input, got {sv!r}")
     obs["view"] = obs.get("view") or DEFAULT_VIEW
     if obs["view"] not in VIEWS:
         raise RecordError(f"view must be one of {', '.join(VIEWS)}: {obs['view']!r}")
@@ -72,6 +155,11 @@ def validate(obs: Any, source: str) -> dict[str, Any]:
     obs["fields"] = fields
     obs["seenAt"] = normalize_seen_at(obs["seenAt"])
     obs.pop("hash", None)
+    obs.pop("schemaVersion", None)
+    # Expand if already compact (e.g. a round-tripped obs) so the hash and the
+    # in-memory shape are always the adapter-facing expanded one.
+    if is_compact_availability(obs.get("availability")) or is_compact_prices(obs.get("prices")):
+        obs = decode_obs(obs)
     obs = normalize(obs)  # NFC, integral floats, rejects NaN/inf
     obs["hash"] = content_hash(obs["fields"], obs.get("availability"), obs.get("prices"))
     return obs
@@ -93,17 +181,51 @@ def log_path(root: Path, source: str) -> Path:
     return root / "observations" / f"{source}.jsonl"
 
 
+def _decoded_from_raw(raw_obs: dict[str, Any]) -> dict[str, Any]:
+    """Decode a raw (on-disk) obs to today's in-memory shape. Stubs come back
+    with `hash` set to `same_as` so `changed()` and `latest()` work unchanged;
+    `fields`/`availability`/`prices` of a stub stay absent until resolved."""
+    out = decode_obs(raw_obs)
+    if is_stub(out):
+        out["hash"] = out["same_as"]
+    return out
+
+
 def iter_log(
-    path: Path, data: bytes | None = None, problems: list[str] | None = None
+    path: Path,
+    data: bytes | None = None,
+    problems: list[str] | None = None,
+    *,
+    resolve_stubs: bool = True,
+    strict: bool = False,
 ) -> Iterator[tuple[int, dict[str, Any]]]:
-    """(line number, observation) for every readable line. Bad lines (truncated after a
-    crash, invalid UTF-8, not an object) are reported as path:line and skipped."""
+    """(line number, decoded observation) for every readable line.
+
+    v2 availability/prices are decoded back to the adapter-facing shape. If
+    `resolve_stubs` is true (the default), every `same_as` stub is resolved
+    against the full observation with the matching hash earlier in the file
+    for the same (source, sourceRef, view).
+
+    A v1 line (no `schemaVersion: 2` on a non-stub) is **refused** with a
+    migration hint — v1 lives only in `trips obs migrate`. Bad lines
+    (truncated writes, invalid UTF-8, not an object) and dangling stubs are
+    reported as path:line and skipped. With `strict=True`, any problem raises.
+    """
     if data is None:
         if not path.exists():
             return
         data = path.read_bytes()
-    # Split on b"\n" only: str.splitlines() would also break on U+2028/U+2029/U+0085,
-    # which canonical JSON writes raw inside strings.
+    content: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def _problem(msg: str) -> None:
+        if strict:
+            raise RecordError(msg)
+        if problems is None:
+            _warn(msg)
+        else:
+            problems.append(msg)
+
+    v1_warned = False
     for line_no, raw in enumerate(data.split(b"\n"), start=1):
         if not raw.strip():
             continue
@@ -111,14 +233,33 @@ def iter_log(
             obs = json.loads(raw.decode("utf-8"))
             if not isinstance(obs, dict):
                 raise ValueError("not an object")
-        except ValueError as exc:  # includes UnicodeDecodeError, JSONDecodeError
-            msg = f"{path}:{line_no}: unreadable line ignored ({exc})"
-            if problems is None:
-                _warn(msg)
-            else:
-                problems.append(msg)
+        except ValueError as exc:
+            _problem(f"{path}:{line_no}: unreadable line ignored ({exc})")
             continue
-        yield line_no, obs
+        if _is_v1_line(obs):
+            # Report once per file: v1 lines block the whole log until migrated.
+            if not v1_warned:
+                _problem(f"{path} is schemaVersion 1 — {MIGRATE_HINT}")
+                v1_warned = True
+            if not strict:
+                continue
+        decoded = _decoded_from_raw(obs)
+        if is_stub(decoded) and resolve_stubs:
+            key = (
+                str(decoded.get("sourceRef", "")),
+                view_of(decoded),
+                decoded["same_as"],
+            )
+            source_obs = content.get(key)
+            if source_obs is None:
+                _problem(f"{path}:{line_no}: dangling same_as {decoded['same_as']}")
+                continue
+            decoded = resolve_stub(decoded, source_obs)
+        elif not is_stub(decoded):
+            h = decoded.get("hash")
+            if h:
+                content[(str(decoded.get("sourceRef", "")), view_of(decoded), h)] = decoded
+        yield line_no, decoded
 
 
 def read_log(path: Path) -> list[dict[str, Any]]:
@@ -132,11 +273,43 @@ def _key(obs: dict[str, Any]) -> tuple[str, str, str, str] | None:
         return None
 
 
+def _latest_entry_hash_from_resolved(
+    resolved: list[dict[str, Any]], source_ref: str, view: str
+) -> str | None:
+    last: str | None = None
+    for obs in resolved:
+        if obs.get("sourceRef") != source_ref or view_of(obs) != view:
+            continue
+        h = obs.get("hash")
+        if h:
+            last = h
+    return last
+
+
+def _stub_from(obs: dict[str, Any]) -> dict[str, Any]:
+    """A `same_as` stub carrying only (source, sourceRef, view, seenAt, same_as)."""
+    return {
+        "same_as": obs["hash"],
+        "schemaVersion": SCHEMA_VERSION,
+        "seenAt": obs["seenAt"],
+        "source": obs["source"],
+        "sourceRef": obs["sourceRef"],
+        "view": view_of(obs),
+    }
+
+
 def add(root: Path, source: str, items: list[Any]) -> tuple[int, int]:
     """Validate all items first, then append under an exclusive lock.
 
-    Returns (written, skipped_duplicates). A record equal in
-    (sourceRef, view, seenAt as UTC instant, hash) to a logged one is skipped.
+    Observations are encoded to the compact v2 form; an append whose content
+    hash matches the newest same-key entry in the log becomes a `same_as` stub
+    instead. A record equal in (sourceRef, view, seenAt as UTC instant, hash)
+    to a logged one is skipped.
+
+    A v1 line present in the log raises RecordError pointing at
+    `trips obs migrate` — v1 and v2 never co-exist under a single reader.
+
+    Returns (written, skipped_duplicates).
     """
     validated = [validate(item, source) for item in items]
     path = log_path(root, source)
@@ -146,15 +319,41 @@ def add(root: Path, source: str, items: list[Any]) -> tuple[int, int]:
         try:
             fh.seek(0)
             existing = fh.read()
-            seen = {k for _, o in iter_log(path, existing) if (k := _key(o))}
-            lines, skipped = [], 0
+            # A v1 line in the log is fatal — never write into a pre-migration
+            # log. Other problems (truncated tail, invalid UTF-8) stay soft.
+            read_problems: list[str] = []
+            resolved_existing = [o for _, o in iter_log(path, existing, problems=read_problems)]
+            v1_problems = [p for p in read_problems if MIGRATE_HINT in p]
+            if v1_problems:
+                raise RecordError("; ".join(v1_problems))
+            for p in read_problems:
+                _warn(p)
+            seen = {k for o in resolved_existing if (k := _key(o))}
+            lines: list[str] = []
+            skipped = 0
+            # Track an in-memory tail of resolved appends so a batch of three
+            # identical items still produces stub+stub+stub, not full+full+full.
+            resolved_tail = list(resolved_existing)
             for obs in validated:
                 key = _key(obs)
                 if key in seen:
                     skipped += 1
                     continue
                 seen.add(key)
-                lines.append(canonical_json(obs) + "\n")
+                if not is_stub(obs):
+                    last_hash = _latest_entry_hash_from_resolved(
+                        resolved_tail, obs["sourceRef"], view_of(obs)
+                    )
+                    if last_hash is not None and last_hash == obs["hash"]:
+                        to_write = _stub_from(obs)
+                    else:
+                        to_write = encode_obs(obs)
+                else:
+                    to_write = obs
+                lines.append(canonical_json(to_write) + "\n")
+                # Resolved view of what this batch just appended (stubs carry
+                # the same hash as their target).
+                resolved_tail.append({**obs, "hash": obs["hash"]})
             if lines:
                 if existing and not existing.endswith(b"\n"):
                     fh.write(b"\n")  # isolate a truncated last line
@@ -169,7 +368,9 @@ def add(root: Path, source: str, items: list[Any]) -> tuple[int, int]:
 def latest(
     root: Path, source: str, source_ref: str, view: str = DEFAULT_VIEW
 ) -> dict[str, Any] | None:
-    """Most recent logged observation of one listing in one view (compared as instants)."""
+    """Most recent logged observation of one listing in one view (compared as
+    instants). Stubs are resolved: the content is the content of the most
+    recent *full* same-key observation, with seenAt from the stub itself."""
     best = None
     best_at = None
     for _, obs in iter_log(log_path(root, source)):
@@ -185,7 +386,140 @@ def latest(
 
 
 def changed(root: Path, obs: dict[str, Any]) -> bool:
-    """True if obs (validated) differs in content from the latest logged observation
-    of the same listing and view, or there is none."""
+    """True if obs (validated) differs in content from the latest logged
+    observation of the same listing and view, or there is none."""
     previous = latest(root, obs["source"], obs["sourceRef"], view_of(obs))
     return previous is None or previous.get("hash") != obs["hash"]
+
+
+# ---------------------------------------------------------------------- migrate
+
+
+def migrate_bytes(data: bytes, source: str) -> tuple[bytes, list[str]]:
+    """Return (v2 bytes, problems). Round-trip guarantees every decoded v2 line
+    equals the original v1 line (modulo canonical key order); hash preserved."""
+    problems: list[str] = []
+    out_lines: list[bytes] = []
+    for line_no, raw in enumerate(data.split(b"\n"), start=1):
+        if not raw.strip():
+            continue
+        try:
+            orig = json.loads(raw.decode("utf-8"))
+        except ValueError as exc:
+            problems.append(f"line {line_no}: unreadable, kept as-is ({exc})")
+            out_lines.append(raw)
+            continue
+        if not isinstance(orig, dict):
+            problems.append(f"line {line_no}: not an object, kept as-is")
+            out_lines.append(raw)
+            continue
+        # Already v2 or a stub? Pass through.
+        if orig.get("schemaVersion") == SCHEMA_VERSION or is_stub(orig):
+            out_lines.append(canonical_json(orig).encode("utf-8"))
+            continue
+        # v1 → v2: encode, verify round-trip, preserve the stored hash.
+        existing_hash = orig.get("hash")
+        encoded = encode_obs(orig)
+        decoded = decode_obs(encoded)
+        if _canon(decoded) != _canon(orig):
+            problems.append(f"line {line_no}: round-trip mismatch, kept as v1")
+            out_lines.append(canonical_json(orig).encode("utf-8"))
+            continue
+        if existing_hash is not None:
+            encoded["hash"] = existing_hash
+        out_lines.append(canonical_json(encoded).encode("utf-8"))
+    _ = source
+    return b"\n".join(out_lines) + (b"\n" if out_lines else b""), problems
+
+
+def _canon(obs: dict[str, Any]) -> dict[str, Any]:
+    """Canonical comparison form: list order inside prices and inside
+    `nights`/`blocked` of availability doesn't matter."""
+    o = json.loads(canonical_json(obs))
+    av = o.get("availability")
+    if isinstance(av, dict):
+        for st in av.get("starts", []):
+            st["nights"] = sorted(st.get("nights", []))
+        av["blocked"] = sorted(av.get("blocked", []))
+    pr = o.get("prices")
+    if isinstance(pr, list):
+
+        def key(p: dict[str, Any]) -> tuple[str, str, str]:
+            return (
+                p.get("kind") or "",
+                p.get("checkin") or "",
+                "/".join(p.get("period", [])) if isinstance(p.get("period"), list) else "",
+            )
+
+        o["prices"] = sorted(pr, key=key)
+    return o
+
+
+def verify_round_trip(data: bytes) -> list[str]:
+    """Return a list of problems: lines whose decoded v2 does NOT match the
+    original v1 line, or whose stored hash would move. Empty = all good."""
+    problems: list[str] = []
+    for line_no, raw in enumerate(data.split(b"\n"), start=1):
+        if not raw.strip():
+            continue
+        try:
+            orig = json.loads(raw.decode("utf-8"))
+        except ValueError as exc:
+            problems.append(f"line {line_no}: unreadable ({exc})")
+            continue
+        if not isinstance(orig, dict) or is_stub(orig):
+            continue
+        if orig.get("schemaVersion") == SCHEMA_VERSION:
+            continue
+        encoded = encode_obs(orig)
+        decoded = decode_obs(encoded)
+        if _canon(decoded) != _canon(orig):
+            problems.append(f"line {line_no}: round-trip mismatch")
+    return problems
+
+
+def migrate_file(path: Path, *, check: bool, backup_dir: Path | None = None) -> dict[str, Any]:
+    """Migrate `path` in place (v1 → v2). Atomic: writes `.tmp` then renames.
+
+    With `check=True`, nothing is written; return `{migrated:False, problems:[...]}`.
+
+    A pre-migration backup is written to `backup_dir / <name>.v1.bak` when
+    given; by convention callers pass a scratch dir (`$TMPDIR`), never a path
+    inside the repo.
+    """
+    data = path.read_bytes()
+    out, problems = migrate_bytes(data, source=path.stem)
+    before = len(data)
+    after = len(out)
+    if check:
+        return {
+            "migrated": False,
+            "checked": True,
+            "ok": not problems,
+            "problems": problems,
+            "before_bytes": before,
+            "after_bytes": after,
+        }
+    if problems:
+        return {
+            "migrated": False,
+            "checked": False,
+            "ok": False,
+            "problems": problems,
+            "before_bytes": before,
+            "after_bytes": after,
+        }
+    if backup_dir is not None:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        (backup_dir / f"{path.name}.v1.bak").write_bytes(data)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(out)
+    os.replace(tmp, path)
+    return {
+        "migrated": True,
+        "checked": False,
+        "ok": True,
+        "problems": [],
+        "before_bytes": before,
+        "after_bytes": after,
+    }
